@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Cierres Waze · SGD
 // @namespace    http://tampermonkey.net/
-// @version      1.5.0
+// @version      1.6.0
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze-sgd.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze-sgd.user.js
-// @description  v1.5: en «Por cerrar» cada fila muestra también las iniciales del analista. Actualización automática desde GitHub. v1.4: en la web, «Cambiar lector» (reintentar con IA o pasar al lector normal) y «Saltar» (deja el expediente para después). v1.3: baja los expedientes nuevos de tus emisores y los pasa a la web de uno en uno. Botón flotante en el SGD: lista los cierres ya cargados en Waze a los que falta cerrar el expediente, rellena los pasos y, cuando despachas, avisa a la web de Cierres Waze (paso 4). Avisa también de los rechazados que el emisor ya devolvió a tu bandeja.
+// @description  v1.6: la web se consulta solo con «↻ Actualizar» (y al descargar o despachar); antes preguntaba cada 3 minutos. v1.5: en «Por cerrar» cada fila muestra también las iniciales del analista. Actualización automática desde GitHub. v1.4: en la web, «Cambiar lector» (reintentar con IA o pasar al lector normal) y «Saltar» (deja el expediente para después). v1.3: baja los expedientes nuevos de tus emisores y los pasa a la web de uno en uno. Botón flotante en el SGD: lista los cierres ya cargados en Waze a los que falta cerrar el expediente, rellena los pasos y, cuando despachas, avisa a la web de Cierres Waze (paso 4). Avisa también de los rechazados que el emisor ya devolvió a tu bandeja.
 // @author       Cierres Waze
 // @match        https://sgd.mtt.cl/exedoc/*
 // @match        https://cierres-waze.vercel.app/*
@@ -42,6 +42,11 @@
  *    ofrecen al final de la tanda.
  *  - v1.5: en «Por cerrar» la fila muestra, junto a la sigla del emisor, las iniciales del analista (p. ej. «PVC GGB»); la web las entrega en la
  *    lista de pendientes. Esta versión se actualiza sola desde GitHub (@updateURL): Tampermonkey la revisa cuando sube el número de @version.
+ *  - v1.6: consumo de la base. La versión anterior pedía los rechazados cada 3 minutos desde cualquier pestaña del SGD abierta, lo que impedía que
+ *    la base de datos se apagara. Ahora ni el reloj, ni cargar páginas, ni abrir el panel o cambiar de pestaña consultan la web: se muestra lo
+ *    guardado, con su hora. Una franja con «↻ Actualizar» (común a las tres pestañas) pide «Por cerrar» y «Devueltos». «Devueltos» se cuenta al
+ *    ver la bandeja, comparando con la lista guardada. Descargar (o reintentar) pide siempre los devueltos del momento; despachar y ✔ avisan a la web.
+ *    NO volver a poner consultas periódicas.
  *  - La clave de la extensión (CW_CLAVE) es la misma de las demás extensiones del proyecto: no compartir este archivo fuera del equipo.
  */
 (function () {
@@ -56,7 +61,7 @@ const CW_CLAVE = '1c10c6f972296738e4082b8e41ecd529d2b3fad4dedf49ab';
 const TEXTO_COMENTARIO = 'cierre cargado en Waze';
 const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.3';
 
-const K_PLAN = 'sgd_plan', K_PEND = 'sgd_pendientes', K_CACHE = 'sgd_cache', K_LOG = 'sgd_log', K_SENAL = 'sgd_senal_web';
+const K_PLAN = 'sgd_plan', K_PEND = 'sgd_pendientes', K_CACHE = 'sgd_cache', K_LOG = 'sgd_log', K_RECH = 'sgd_rech', K_SENAL = 'sgd_senal_web';
 const gget = (k, d) => { try { const v = GM_getValue(k, d); return v === undefined ? d : v; } catch (e) { return d; } };
 const gset = (k, v) => { try { GM_setValue(k, v); } catch (e) { /* sin almacenamiento */ } };
 const gdel = k => { try { GM_deleteValue(k); } catch (e) { /* nada */ } };
@@ -355,8 +360,9 @@ const transitorio = st => st === 0 || st === 404 || st === 408 || st === 429 || 
 async function cargarLista(mostrar) {
     const r = await pedir('/api/extension/sgd/pendientes', {});
     if (r.status === 200 && r.datos && Array.isArray(r.datos.cierres)) {
-        gset(K_CACHE, { ts: Date.now(), cierres: r.datos.cierres });
-        if (mostrar) { estado.lista = r.datos.cierres; estado.listaError = ''; pintar(); }
+        const ahora = Date.now();
+        gset(K_CACHE, { ts: ahora, cierres: r.datos.cierres });
+        if (mostrar) { estado.lista = r.datos.cierres; estado.listaTs = ahora; estado.listaError = ''; pintar(); }
         return r.datos.cierres;
     }
     if (mostrar) {
@@ -369,19 +375,47 @@ async function cargarLista(mostrar) {
     return null;
 }
 
-// Rechazados de la web (solo lectura; no se guardan: la lista vive en memoria y se pide de nuevo al abrir el SGD, el panel o con ↻).
+// Rechazados de la web (solo lectura). Se guardan con su hora y se reutilizan entre páginas: solo se vuelven a pedir con «↻ Actualizar» o al
+// descargar. El conteo de «Devueltos» no consulta nada: compara esta lista guardada con la bandeja que se está viendo.
 // `urlWeb` es la web que respondió (la publicada o, si no, la local) y es a la que apuntan los enlaces de «Devueltos».
+// Devuelve la lista recién traída, o null si la web no respondió (en ese caso se conserva la última guardada).
 async function cargarRechazados() {
     const r = await pedir('/api/extension/sgd/rechazados', {});
+    let frescos = null;
     if (r.status === 200 && r.datos && Array.isArray(r.datos.cierres)) {
-        estado.rechazados = r.datos.cierres; estado.rechError = ''; estado.rechTs = Date.now(); estado.urlWeb = (r.destino && r.destino.url) || CW_DESTINOS[0].url;
+        frescos = r.datos.cierres;
+        estado.rechazados = frescos; estado.rechError = ''; estado.rechTs = Date.now(); estado.urlWeb = (r.destino && r.destino.url) || CW_DESTINOS[0].url;
+        gset(K_RECH, { ts: estado.rechTs, cierres: frescos, url: estado.urlWeb });
     } else {
-        estado.rechazados = null; estado.rechTs = Date.now();         // también se anota el intento fallido: se vuelve a probar a los 3 min, no cada segundo
         estado.rechError = r.status === 401 || r.status === 404 ? 'La web todavía no tiene la función de rechazados (falta publicarla).' : 'No pude hablar con la web de Cierres Waze' + (r.status ? ' (código ' + r.status + ')' : '') + '.';
     }
     recontar(true);
-    return estado.rechazados;
+    return frescos;
 }
+
+// «↻ Actualizar»: el único momento en que se piden las listas porque sí. Vale para las tres pestañas («Descargados» solo relee las copias guardadas).
+async function actualizarTodo() {
+    if (estado.actualizando) return;
+    estado.actualizando = true; estado.listaError = ''; estado.rechError = ''; estado.avisoLista = ''; pintar();
+    try { await Promise.all([cargarLista(true), cargarRechazados()]); } catch (e) { log('actualizar: ' + e.message); }
+    estado.actualizando = false; recontar(true); pintar();
+}
+// quita un cierre de la lista «Por cerrar», también de la copia guardada (así no reaparece al cambiar de página)
+function quitarDeLista(id) {
+    estado.lista = estado.lista.filter(x => x.id !== id);
+    const g = gget(K_CACHE, null);
+    if (g && Array.isArray(g.cierres)) { gset(K_CACHE, { ts: g.ts, cierres: g.cierres.filter(x => x.id !== id) }); }
+}
+// Antigüedad de lo que se está mostrando: la más vieja de las dos listas que vienen de la web (0 = todavía no hay datos)
+const datosTs = () => estado.listaTs && estado.rechTs ? Math.min(estado.listaTs, estado.rechTs) : 0;
+function textoActualizado(ts) {
+    if (!ts) return 'Sin datos de la web. Pulsa «↻ Actualizar».';
+    const d = new Date(ts), p = n => String(n).padStart(2, '0'), min = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+    const dia = d.toDateString() === new Date().toDateString() ? 'hoy' : p(d.getDate()) + '-' + p(d.getMonth() + 1);
+    const hace = min < 1 ? 'recién' : min < 60 ? 'hace ' + min + ' min' : min < 1440 ? 'hace ' + Math.floor(min / 60) + ' h' : 'hace ' + Math.floor(min / 1440) + (min < 2880 ? ' día' : ' días');
+    return 'Actualizado ' + dia + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ' (' + hace + ')';
+}
+const datosViejos = ts => !!ts && Date.now() - ts > 24 * 3600000;
 
 // Aviso «expediente cerrado»: si no hay conexión se guarda y se reintenta solo (a los 7 días se descarta)
 const leerPend = () => { const v = gget(K_PEND, []); return Array.isArray(v) ? v : []; };
@@ -393,7 +427,7 @@ async function reintentarPendientes() {
     const queda = [];
     for (const x of l) {
         const r = await enviarCerrado(x.aviso);
-        if (r.status === 200 || (r.status && !transitorio(r.status))) { log('aviso pendiente entregado: ' + x.aviso.exp + ' → ' + r.status); if (r.status === 200) gset(K_SENAL, { ts: Date.now(), exp: x.aviso.exp }); }
+        if (r.status === 200 || (r.status && !transitorio(r.status))) { log('aviso pendiente entregado: ' + x.aviso.exp + ' → ' + r.status); if (r.status === 200) { gset(K_SENAL, { ts: Date.now(), exp: x.aviso.exp }); quitarDeLista(x.aviso.id); pintar(); } }
         else queda.push(x);
     }
     gset(K_PEND, queda);
@@ -618,7 +652,7 @@ async function avisarWeb(p) {
     const a = { id: p.cierre.id, exp: p.cierre.exp };
     const r = await enviarCerrado(a);
     estado.resultado = { exp: a.exp, cierre: p.cierre, status: r.status, datos: r.datos, agregadoConfirmado: p.agregadoConfirmado !== false };
-    if (r.status === 200) { gset(K_SENAL, { ts: Date.now(), exp: a.exp }); log('web: ' + (r.datos && r.datos.resultado) + ' ' + a.exp); }
+    if (r.status === 200) { gset(K_SENAL, { ts: Date.now(), exp: a.exp }); log('web: ' + (r.datos && r.datos.resultado) + ' ' + a.exp); quitarDeLista(a.id); }
     else if (r.status === 409 || r.status === 400) { log('la web rechazó el aviso: ' + JSON.stringify(r.datos || {})); }
     else { const l = leerPend(); l.push({ aviso: a, ts: Date.now() }); gset(K_PEND, l.slice(-50)); estado.resultado.encolado = true; log('sin conexión con la web: aviso guardado para reintentar'); }
     borrarPlan(); cargarLista(true).catch(() => {});
@@ -670,8 +704,9 @@ function ejecutar(c) {
 }
 
 // ─── Interfaz: botón flotante con el logo de Waze y panel (en un shadow DOM para no mezclarse con el SGD) ───────────────────
-const estado = { lista: (gget(K_CACHE, null) || {}).cierres || [], listaError: '', plan: leerPlan(), error: '', resultado: null, cancelar: false, cancelado: false, dudaDespacho: false, abierto: false, sel: null, confirmar: null, avisoLista: '', toast: '',
-    pest: 'cerrar', rechazados: null, rechError: '', rechTs: 0, urlWeb: '', vistos: null, bandejaEn: 'otra',
+const guardadoRech = gget(K_RECH, null) || {};
+const estado = { listaTs: (gget(K_CACHE, null) || {}).ts || 0, actualizando: false, lista: (gget(K_CACHE, null) || {}).cierres || [], listaError: '', plan: leerPlan(), error: '', resultado: null, cancelar: false, cancelado: false, dudaDespacho: false, abierto: false, sel: null, confirmar: null, avisoLista: '', toast: '',
+    pest: 'cerrar', rechazados: Array.isArray(guardadoRech.cierres) ? guardadoRech.cierres : null, rechError: '', rechTs: Array.isArray(guardadoRech.cierres) ? guardadoRech.ts || 0 : 0, urlWeb: guardadoRech.url || '', vistos: null, bandejaEn: 'otra',
     // descargas (v1.3): corrida = la descarga en curso · dlModal: null | 'inicio' | 'config' · dlResultado = resumen de la última · lento = «el SGD está lento»
     corrida: null, errorDl: '', dlModal: null, dlResultado: null, lento: null, emiError: '', emiEdit: -1, emiBuscando: false, selDes: null, confirmarDes: null };
 const ui = { shadow: null };
@@ -747,6 +782,10 @@ ul.em { list-style: none; margin: 0; padding: 0; } ul.em li { display: flex; ali
 ul.em li .nm { flex: 1; } ul.em li .ic { cursor: pointer; color: #667; font-size: 14px; background: none; border: 0; padding: 2px 4px; }
 .inp { border: 1px solid #b9c1ce; border-radius: 6px; padding: 7px 9px; font-size: 13px; width: 100%; background: #fff; color: #1b2538; }
 .lnk { background: none; border: 0; color: #0b6bc4; cursor: pointer; font: inherit; font-size: 12px; padding: 4px 0; }
+/* franja «Actualizado…» (v1.6) */
+.act { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; background: #f4f8fd; border-bottom: 1px solid #d9dee6; font-size: 12px; color: #566; }
+.act .btn { padding: 5px 11px; font-size: 12px; background: #2196f3; color: #fff; white-space: nowrap; }
+.act.viejo { background: #fff1de; color: #8a4b00; }
 `;
 function montar() {
     if (ui.shadow) return;
@@ -754,7 +793,7 @@ function montar() {
     ui.shadow = host.attachShadow({ mode: 'open' });
     ui.shadow.innerHTML = '<style>' + CSS + '</style><button id="fab" title="Cierres Waze: expedientes por cerrar en el SGD" aria-label="Abrir Cierres Waze"></button><div id="panel" role="dialog" aria-label="Cierres Waze en el SGD"></div><div id="modal"></div>';
     document.documentElement.appendChild(host);
-    ui.shadow.getElementById('fab').addEventListener('click', () => { estado.abierto = !estado.abierto; pintar(); if (estado.abierto && !estado.plan) { cargarLista(true); if (Date.now() - estado.rechTs > 30000) cargarRechazados().catch(() => {}); } });
+    ui.shadow.getElementById('fab').addEventListener('click', () => { estado.abierto = !estado.abierto; pintar(); });   // abrir el panel no consulta la web
     const manejar = ev => {
         const t = ev.target.closest('[data-a]'); if (!t) return; const a = t.dataset.a;
         if (dlAccion(a, t)) return;
@@ -764,10 +803,9 @@ function montar() {
         else if (a === 'hecho') { estado.sel = Number(t.dataset.id); estado.confirmar = Number(t.dataset.id); pintar(); }
         else if (a === 'si-manual') { const c = estado.lista.find(x => x.id === Number(t.dataset.id)); if (c) marcarManual(c); }
         else if (a === 'no-manual') { estado.confirmar = null; pintar(); }
-        else if (a === 'act') { cargarLista(true); }
+        else if (a === 'actualizar') { actualizarTodo(); }
         else if (a === 't-cerrar') { estado.pest = 'cerrar'; pintar(); }
-        else if (a === 't-dev') { estado.pest = 'dev'; pintar(); if (Date.now() - estado.rechTs > 30000) cargarRechazados().catch(() => {}); }
-        else if (a === 'act-dev') { cargarRechazados().catch(() => {}); }
+        else if (a === 't-dev') { estado.pest = 'dev'; recontar(false); pintar(); }
         else if (a === 'cancelar') {
             if (corriendo) { estado.cancelar = true; pintar(); }
             else {
@@ -821,15 +859,20 @@ function pestanasHTML() {
     const nd = devueltos().length;
     return '<div class="tabs"><button class="tab' + (estado.pest === 'cerrar' ? ' on' : '') + '" data-a="t-cerrar">Por cerrar <span class="n">' + estado.lista.length + '</span></button>' +
         '<button class="tab dev' + (estado.pest === 'dev' ? ' on' : '') + '" data-a="t-dev">Devueltos <span class="n' + (nd ? ' hay' : '') + '">' + nd + '</span></button>' +
-        '<button class="tab des' + (estado.pest === 'des' ? ' on' : '') + '" data-a="t-des">Descargados <span class="n' + (listosDe(leerCola()).length ? ' hay' : '') + '">' + listosDe(leerCola()).length + '</span></button></div>';
+        '<button class="tab des' + (estado.pest === 'des' ? ' on' : '') + '" data-a="t-des">Descargados <span class="n' + (listosDe(leerCola()).length ? ' hay' : '') + '">' + listosDe(leerCola()).length + '</span></button></div>' + franjaHTML();
+}
+// Franja común a las tres pestañas: de cuándo es lo que se ve y el único botón que pide las listas a la web
+function franjaHTML() {
+    const ts = datosTs();
+    return '<div class="act' + (datosViejos(ts) ? ' viejo' : '') + '"><span id="act-txt">' + esc(textoActualizado(ts)) + '</span><button class="btn" data-a="actualizar"' + (estado.actualizando ? ' disabled' : '') + ' title="Pide a la web «Por cerrar» y «Devueltos». No descarga ni abre expedientes">' + (estado.actualizando ? 'Actualizando…' : '↻ Actualizar') + '</button></div>';
 }
 // Pestaña «Devueltos»: rechazados que el emisor ya devolvió (están en la primera hoja de la bandeja). Cada fila es un enlace a su ficha en la web.
 const resumir = (t, n) => { t = String(t).replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
 function devueltosHTML(reg) {
     const dv = devueltos();
-    let h = '<div class="sub"><span>Rechazados que el emisor ya devolvió <b>(' + dv.length + ')</b></span><button class="btn" data-a="act-dev" title="Pedir los rechazados de nuevo a la web">↻</button></div><div class="lista">';
-    if (estado.rechError) h += '<div class="av err">' + esc(estado.rechError) + '</div>';
-    else if (!estado.rechazados) h += '<div class="av info">Consultando la web…</div>';
+    let h = '<div class="sub"><span>Rechazados que el emisor ya devolvió <b>(' + dv.length + ')</b></span></div><div class="lista">';
+    if (estado.rechError) h += '<div class="av err">' + esc(estado.rechError) + (estado.rechazados ? ' Se muestra la última lista guardada.' : '') + '</div>';
+    if (!estado.rechazados) h += '<div class="av info">' + (estado.actualizando ? 'Consultando la web…' : 'Pulsa «↻ Actualizar» para traer los rechazados.') + '</div>';
     else if (estado.bandejaEn === 'otra') h += '<div class="av info">Aquí no puedo ver la bandeja. Pulsa «Bandeja de entrada» del SGD para contar los devueltos.</div>';
     else if (estado.bandejaEn === 'vacia') h += '<div class="av info">La bandeja del SGD está vacía: pulsa «Bandeja de entrada» para contar los devueltos.</div>';
     else if (!dv.length) h += '<div class="av ok">Ningún rechazado ha vuelto a tu bandeja (primera hoja).</div>';
@@ -844,11 +887,11 @@ function listaHTML(reg) {
     const sel = estado.lista.find(c => c.id === estado.sel);
     if (estado.pest === 'dev') return pestanasHTML() + devueltosHTML(reg);
     if (estado.pest === 'des') return descargadosHTML(reg);
-    let h = pestanasHTML() + '<div class="sub"><span>Cargados en Waze · falta cerrar en el SGD <b>(' + estado.lista.length + ')</b></span><button class="btn" data-a="act" title="Pedir la lista de nuevo a la web">↻</button></div><div class="lista">';
+    let h = pestanasHTML() + '<div class="sub"><span>Cargados en Waze · falta cerrar en el SGD <b>(' + estado.lista.length + ')</b></span></div><div class="lista">';
     if (estado.avisoLista) h += '<div class="av err" style="margin:0 0 8px">' + esc(estado.avisoLista) + '</div>';
     if (estado.listaError) h += '<div class="av info" style="margin:0 0 8px">' + esc(estado.listaError) + '</div>';
     if (estado.cancelado) h += '<div class="av info" style="margin:0 0 8px">Cancelado. No se despachó nada; lo que ya quedó escrito en el SGD sigue ahí.</div>';
-    if (!estado.lista.length && !estado.listaError) h += '<div class="av ok" style="margin:0 0 8px">No queda ningún cierre pendiente en el SGD. 🎉</div>';
+    if (!estado.lista.length && !estado.listaError) h += estado.listaTs ? '<div class="av ok" style="margin:0 0 8px">No queda ningún cierre pendiente en el SGD. 🎉</div>' : '<div class="av info" style="margin:0 0 8px">Pulsa «↻ Actualizar» para traer la lista.</div>';
     h += estado.lista.map(c => {
         const conf = estado.confirmar === c.id ? '<div class="conf"><span>¿Marcar <b>' + esc(c.exp) + '</b> como cerrado en la web, sin ejecutar nada?</span><button class="btn ok sm" data-a="si-manual" data-id="' + c.id + '">Sí</button><button class="btn sm" data-a="no-manual">No</button></div>' : '';
         return '<div class="row' + (estado.sel === c.id ? ' sel' : '') + '" data-a="fila" data-id="' + c.id + '"><b>' + esc(c.exp) + '</b><span class="pill">' + esc(c.emisor || '—') + '</span>' +
@@ -866,9 +909,9 @@ async function marcarManual(c) {
     estado.confirmar = null; estado.avisoLista = ''; log('marcado a mano como despachado: ' + c.exp);
     const a = { id: c.id, exp: c.exp };
     const r = await enviarCerrado(a);
-    if (r.status === 200) { gset(K_SENAL, { ts: Date.now(), exp: a.exp }); log('web: ' + (r.datos && r.datos.resultado) + ' ' + a.exp); estado.lista = estado.lista.filter(x => x.id !== c.id); estado.sel = null; aviso('✔ ' + a.exp + ' marcado como cerrado en la web'); cargarLista(true).catch(() => {}); }
+    if (r.status === 200) { gset(K_SENAL, { ts: Date.now(), exp: a.exp }); log('web: ' + (r.datos && r.datos.resultado) + ' ' + a.exp); quitarDeLista(c.id); estado.sel = null; aviso('✔ ' + a.exp + ' marcado como cerrado en la web'); cargarLista(true).catch(() => {}); }
     else if (r.status === 409 || r.status === 400) { log('la web rechazó el aviso manual: ' + JSON.stringify(r.datos || {})); estado.avisoLista = 'La web no aceptó marcar ' + a.exp + (r.datos && r.datos.esperado ? ' (esperaba ' + r.datos.esperado + ')' : ' (código ' + r.status + ')') + '. Márcalo a mano en el paso 4 de la web.'; pintar(); }
-    else { const l = leerPend(); l.push({ aviso: a, ts: Date.now() }); gset(K_PEND, l.slice(-50)); estado.lista = estado.lista.filter(x => x.id !== c.id); estado.sel = null; log('sin conexión con la web: aviso guardado para reintentar'); aviso('Sin conexión: el aviso de ' + a.exp + ' quedó guardado y se reintentará solo'); }
+    else { const l = leerPend(); l.push({ aviso: a, ts: Date.now() }); gset(K_PEND, l.slice(-50)); quitarDeLista(c.id); estado.sel = null; log('sin conexión con la web: aviso guardado para reintentar'); aviso('Sin conexión: el aviso de ' + a.exp + ' quedó guardado y se reintentará solo'); }
 }
 function ejecucionHTML(p) {
     let h = '<h4>Ejecutando</h4><b>' + esc(p.cierre.exp) + '</b> <span class="pill">' + esc(p.cierre.emisor || '—') + '</span><small style="display:block;color:#566">' + esc(p.cierre.evento) + '</small><ol>';
@@ -1060,9 +1103,9 @@ async function pasoBuscar(c) {
     if (!emi.length) throw new Parar('No hay emisores en la lista. Pulsa ⬇, luego ⚙, y agrega al menos uno.');
     const t = byId(SEL.tablaBandeja);
     if (t && [...t.querySelectorAll('input.rich-filter-input')].some(i => i.value.trim())) throw new Parar('La bandeja tiene un filtro escrito. Bórralo y vuelve a pulsar ⬇.');
-    await cargarRechazados();
-    if (!estado.rechazados) throw new Parar('No pude pedir a la web la lista de devueltos, así que no sé cuáles omitir. ' + (estado.rechError || '') + ' Reintenta en un momento.');
-    const devueltos = new Set(estado.rechazados.map(r => String(r.exp).toUpperCase())), yaListos = new Set(listosDe(leerCola()).map(x => x.exp));
+    const frescos = await cargarRechazados();                      // al descargar siempre se piden en el momento: la lista guardada no basta
+    if (!frescos) throw new Parar('No pude pedir a la web la lista de devueltos, así que no sé cuáles omitir. ' + (estado.rechError || '') + ' Reintenta en un momento.');
+    const devueltos = new Set(frescos.map(r => String(r.exp).toUpperCase())), yaListos = new Set(listosDe(leerCola()).map(x => x.exp));
     const cand = [], vistos = new Set(); let omit = 0, ya = 0, pag = 0;
     for (;;) {
         pag++; c.paginas = pag; guardarCorrida(c); pintar();
@@ -1188,6 +1231,14 @@ async function continuarCorrida() {
                 if (await pasoBuscar(c) === 'nav') break; continue;
             }
             if (c.fase === 'bajar') {
+                // un reintento no pasa por la búsqueda: antes de abrir nada se piden los devueltos del momento, para no bajar uno por error
+                if (c.reintento && !c.verificado) {
+                    const frescos = await cargarRechazados();
+                    if (!frescos) throw new Parar('No pude pedir a la web la lista de devueltos, así que no reintento. ' + (estado.rechError || '') + ' Prueba de nuevo en un momento.');
+                    const dev = new Set(frescos.map(r => String(r.exp).toUpperCase())), fuera = c.cand.filter(x => dev.has(x.exp));
+                    fuera.forEach(x => { quitarDeCola(x.exp); log(x.exp + ' está en devueltos: se omite y se quita de la lista'); });
+                    c.cand = c.cand.filter(x => !dev.has(x.exp)); c.omitidosDev = fuera.length; c.verificado = true; guardarCorrida(c); continue;
+                }
                 if (c.i >= c.cand.length) { finCorrida(c, false); break; }
                 const it = c.cand[c.i];
                 if (pg === 'bandeja') { if (await pasoAbrir(c, it) === 'nav') break; }
@@ -1244,7 +1295,7 @@ function corridaHTML() {
 }
 function resultadoDlHTML(r) {
     let h = '';
-    if (!r.total) h += '<div class="av info"><b>No hay expedientes nuevos de tus emisores.</b>' + (r.omitidos ? '<br>' + r.omitidos + ' devuelto(s) omitido(s) (no cuentan).' : '') + (r.yaListos ? '<br>' + r.yaListos + ' ya estaban descargados.' : '') + '</div>';
+    if (!r.total) h += '<div class="av info"><b>' + (r.reintento ? 'No había nada que reintentar: está en devueltos y se quitó de la lista.' : 'No hay expedientes nuevos de tus emisores.') + '</b>' + (r.omitidos ? '<br>' + r.omitidos + ' devuelto(s) omitido(s) (no cuentan).' : '') + (r.yaListos ? '<br>' + r.yaListos + ' ya estaban descargados.' : '') + '</div>';
     else h += '<div class="av ' + (r.fallo.length || r.detenido ? 'info' : 'ok') + '"><b>' + (r.detenido ? 'Descarga detenida: ' : '✔ ') + r.ok + ' de ' + r.total + ' descargados</b>' + (r.omitidos ? '<br>' + r.omitidos + ' devuelto(s) omitido(s) (no cuentan).' : '') + (r.yaListos ? '<br>' + r.yaListos + ' ya estaban descargados.' : '') + '</div>';
     if (r.fallo.length) h += '<div class="av err"><b>' + r.fallo.length + ' no se pudo descargar</b>' + r.fallo.slice(0, 6).map(f => '<br>' + esc(f.exp) + ' · ' + esc(f.motivo)).join('') + (r.fallo.length > 6 ? '<br>…' : '') + '<br><small>Quedaron en rojo en «Descargados» para reintentar.</small></div>';
     h += '<div class="acc">' + (r.ok || r.fallo.length ? '<button class="btn play" data-a="dl-ver">Ver Descargados</button>' : '') + '<button class="btn" data-a="dl-cerrar">Entendido</button></div>';
@@ -1266,14 +1317,19 @@ function descargadosHTML(reg) {
 (async function iniciar() {
     montar(); pintar();
     setTimeout(() => { reintentarPendientes().catch(e => log('reintento: ' + e.message)); }, 4000);
-    const corridaPrev = leerCorrida();                          // durante una descarga cada página nueva no vuelve a pedir nada a la web
-    if (typeof GM_addValueChangeListener === 'function') { GM_addValueChangeListener(K_COLA, () => { pintar(); }); }
-    if (!corridaPrev) cargarLista(false).then(l => { if (l) { estado.lista = l; pintar(); } }).catch(() => {});
-    // devueltos: se pide la lista de rechazados a la web y se vigila la bandeja (la lista de la bandeja aparece cuando el usuario pulsa «Bandeja de entrada»)
-    let pidiendo = false;
-    const pedirRechazados = () => { if (pidiendo) return; pidiendo = true; cargarRechazados().catch(() => {}).then(() => { pidiendo = false; }); };
-    if (!corridaPrev) pedirRechazados();
-    setInterval(() => { recontar(false); if (!estado.plan && !estado.corrida && Date.now() - estado.rechTs > 3 * 60 * 1000) pedirRechazados(); }, 1500);
+    // Cargar una página del SGD NO consulta la web: se muestra lo guardado. Las listas se piden con «↻ Actualizar» (y, al descargar o despachar, lo necesario).
+    const corridaPrev = leerCorrida();
+    if (typeof GM_addValueChangeListener === 'function') {
+        GM_addValueChangeListener(K_COLA, () => { pintar(); });
+        // si se actualiza en otra pestaña del SGD, esta toma lo mismo sin consultar
+        GM_addValueChangeListener(K_CACHE, (n, a, v, remoto) => { if (remoto && v && Array.isArray(v.cierres)) { estado.lista = v.cierres; estado.listaTs = v.ts || 0; estado.listaError = ''; pintar(); } });
+        GM_addValueChangeListener(K_RECH, (n, a, v, remoto) => { if (remoto && v && Array.isArray(v.cierres)) { estado.rechazados = v.cierres; estado.rechTs = v.ts || 0; estado.urlWeb = v.url || estado.urlWeb; estado.rechError = ''; recontar(true); pintar(); } });
+    }
+    // devueltos: solo se mira la bandeja (aparece cuando pulsas «Bandeja de entrada») y se compara con la lista guardada. De paso, «hace N min» se mantiene al día.
+    setInterval(() => {
+        recontar(false);
+        const el = ui.shadow && ui.shadow.getElementById('act-txt'); if (el) { const t = textoActualizado(datosTs()); if (el.textContent !== t) { el.textContent = t; el.parentElement.classList.toggle('viejo', datosViejos(datosTs())); } }
+    }, 1500);
     // si había una descarga en curso (el SGD cambió de página), se retoma donde iba; si se detuvo por un error, no se reintenta sola
     if (corridaPrev) {
         estado.corrida = corridaPrev; estado.abierto = true;
