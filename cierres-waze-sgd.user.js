@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Cierres Waze · SGD
 // @namespace    http://tampermonkey.net/
-// @version      1.6.0
+// @version      1.8.0
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze-sgd.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze-sgd.user.js
-// @description  v1.6: la web se consulta solo con «↻ Actualizar» (y al descargar o despachar); antes preguntaba cada 3 minutos. v1.5: en «Por cerrar» cada fila muestra también las iniciales del analista. Actualización automática desde GitHub. v1.4: en la web, «Cambiar lector» (reintentar con IA o pasar al lector normal) y «Saltar» (deja el expediente para después). v1.3: baja los expedientes nuevos de tus emisores y los pasa a la web de uno en uno. Botón flotante en el SGD: lista los cierres ya cargados en Waze a los que falta cerrar el expediente, rellena los pasos y, cuando despachas, avisa a la web de Cierres Waze (paso 4). Avisa también de los rechazados que el emisor ya devolvió a tu bandeja.
+// @description  v1.8: en «Por cerrar» llegan también los expedientes modificados por otro, y cada uno se despacha con su propio comentario. v1.7: las listas se actualizan solas cuando TÚ refrescas la bandeja o pulsas «Bandeja de entrada» (y con «↻ Actualizar»); nunca por reloj. v1.6: la web se consulta solo con «↻ Actualizar» (y al descargar o despachar); antes preguntaba cada 3 minutos. v1.5: en «Por cerrar» cada fila muestra también las iniciales del analista. Actualización automática desde GitHub. v1.4: en la web, «Cambiar lector» (reintentar con IA o pasar al lector normal) y «Saltar» (deja el expediente para después). v1.3: baja los expedientes nuevos de tus emisores y los pasa a la web de uno en uno. Botón flotante en el SGD: lista los cierres ya cargados en Waze a los que falta cerrar el expediente, rellena los pasos y, cuando despachas, avisa a la web de Cierres Waze (paso 4). Avisa también de los rechazados que el emisor ya devolvió a tu bandeja.
 // @author       Cierres Waze
 // @match        https://sgd.mtt.cl/exedoc/*
 // @match        https://cierres-waze.vercel.app/*
@@ -47,6 +47,11 @@
  *    guardado, con su hora. Una franja con «↻ Actualizar» (común a las tres pestañas) pide «Por cerrar» y «Devueltos». «Devueltos» se cuenta al
  *    ver la bandeja, comparando con la lista guardada. Descargar (o reintentar) pide siempre los devueltos del momento; despachar y ✔ avisan a la web.
  *    NO volver a poner consultas periódicas.
+ *  - v1.7: «Por cerrar» y los rechazados se piden además cuando TÚ cargas la bandeja: al refrescarla (F5) o al pulsar «Bandeja de entrada» en el menú.
+ *    No cuentan los clics ni las recargas que hace la propia extensión mientras descarga o cierra un expediente, ni las demás páginas del SGD.
+ *  - v1.8: la web entrega también los expedientes que otro modificó (estén o no cargados en Waze), con el comentario que corresponde a cada uno
+ *    («cierre cargado en Waze, modificado por expediente E…» o «cierre no realizado, se solicita modificación con expediente E…»). Para pedirlos la
+ *    extensión avisa `modificados`; las versiones anteriores no los reciben. Todo lo demás se despacha igual que antes.
  *  - La clave de la extensión (CW_CLAVE) es la misma de las demás extensiones del proyecto: no compartir este archivo fuera del equipo.
  */
 (function () {
@@ -59,6 +64,7 @@ const CW_DESTINOS = [
 ];
 const CW_CLAVE = '1c10c6f972296738e4082b8e41ecd529d2b3fad4dedf49ab';
 const TEXTO_COMENTARIO = 'cierre cargado en Waze';
+const comentarioDe = c => (c && c.comentario) || TEXTO_COMENTARIO;   // los modificados traen el suyo desde la web
 const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.3';
 
 const K_PLAN = 'sgd_plan', K_PEND = 'sgd_pendientes', K_CACHE = 'sgd_cache', K_LOG = 'sgd_log', K_RECH = 'sgd_rech', K_SENAL = 'sgd_senal_web';
@@ -358,7 +364,7 @@ async function pedir(ruta, cuerpo, definitivo) {
 const transitorio = st => st === 0 || st === 404 || st === 408 || st === 429 || st >= 500;
 
 async function cargarLista(mostrar) {
-    const r = await pedir('/api/extension/sgd/pendientes', {});
+    const r = await pedir('/api/extension/sgd/pendientes', { modificados: true });
     if (r.status === 200 && r.datos && Array.isArray(r.datos.cierres)) {
         const ahora = Date.now();
         gset(K_CACHE, { ts: ahora, cierres: r.datos.cierres });
@@ -393,7 +399,37 @@ async function cargarRechazados() {
     return frescos;
 }
 
-// «↻ Actualizar»: el único momento en que se piden las listas porque sí. Vale para las tres pestañas («Descargados» solo relee las copias guardadas).
+// ─── [v1.7] Pedir las listas por una acción TUYA en la bandeja ─────────────────────────────────────────────────────────────
+// Pulsar «Bandeja de entrada» cambia de página: se deja anotado (en esta pestaña) y lo atiende la página que se carga. Solo cuentan los clics reales
+// (isTrusted): cuando la extensión pulsa ese menú no se anota nada.
+const K_PIDE = 'sgd_pide_listas', VIDA_PIDE = 2 * 60 * 1000;
+let saliendo = false;
+const tomarPedido = () => { try { const t = Number(sessionStorage.getItem(K_PIDE)) || 0; sessionStorage.removeItem(K_PIDE); return !!t && Date.now() - t < VIDA_PIDE; } catch (e) { return false; } };
+const fueRecarga = () => { try { const n = performance.getEntriesByType('navigation')[0]; return !!n && n.type === 'reload'; } catch (e) { return false; } };
+function pedirPorAccion(motivo) {
+    const c = leerCorrida(), p = leerPlan();
+    if ((c && !c.error) || (p && p.fase === 'corriendo' && !p.detenido)) return;   // la extensión está trabajando sola: no es una acción tuya
+    log('se piden las listas: ' + motivo);
+    actualizarTodo();
+}
+function vigilarBandeja() {
+    window.addEventListener('beforeunload', () => { saliendo = true; setTimeout(() => { saliendo = false; }, 60000); });
+    document.addEventListener('click', ev => {
+        if (!ev.isTrusted || !ev.target || !ev.target.closest || !ev.target.closest('[id^="' + SEL.menuBandeja + '"]')) return;
+        try { sessionStorage.setItem(K_PIDE, String(Date.now())); } catch (e) { return; }
+        // si el SGD no cambia de página, se atiende aquí mismo; si está cambiando, lo hará la página nueva
+        setTimeout(() => { if (!saliendo && tomarPedido()) pedirPorAccion('pulsaste «Bandeja de entrada»'); }, 4000);
+    }, true);
+}
+// al cargar una página: ¿es la bandeja a la que llegaste pulsando el menú, o la acabas de refrescar?
+function atenderCargaBandeja() {
+    if (pagina() !== 'bandeja') return;
+    const pedido = tomarPedido();
+    if (pedido) pedirPorAccion('pulsaste «Bandeja de entrada»');
+    else if (fueRecarga()) pedirPorAccion('refrescaste la bandeja');
+}
+
+// Pide a la web las dos listas. Vale para las tres pestañas («Descargados» solo relee las copias guardadas). Se usa con «↻ Actualizar» y por tus acciones en la bandeja.
 async function actualizarTodo() {
     if (estado.actualizando) return;
     estado.actualizando = true; estado.listaError = ''; estado.rechError = ''; estado.avisoLista = ''; pintar();
@@ -549,19 +585,19 @@ const PASOS = [
         if (e.toLowerCase() !== p.cierre.exp.toLowerCase()) throw new Parar('Se abrió el expediente ' + e + ' y yo buscaba ' + p.cierre.exp + '. Me detengo sin escribir nada.');
         log('página del expediente ' + e);
     } },
-    { en: 'ver', t: 'Escribir «' + TEXTO_COMENTARIO + '» en el comentario', f: async p => {
+    { en: 'ver', t: 'Escribir el comentario', f: async p => {
         const ta = await esperar(() => byId(SEL.comentario), 8000, 'el cuadro de comentario');
         marcar(ta); ta.focus();
         const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-        set.call(ta, TEXTO_COMENTARIO);
+        set.call(ta, comentarioDe(p.cierre));
         ta.dispatchEvent(new Event('input', { bubbles: true })); ta.dispatchEvent(new Event('change', { bubbles: true }));
         await sleep(400);
-        if (ta.value !== TEXTO_COMENTARIO) throw new Parar('El cuadro de comentario no aceptó el texto.');
+        if (ta.value !== comentarioDe(p.cierre)) throw new Parar('El cuadro de comentario no aceptó el texto.');
         desmarcar(ta);
     } },
     { en: 'ver', t: 'Pulsar «Agregar» del comentario (no el botón de archivos)', f: async p => {
         const b = await esperar(() => byId(SEL.agregarComentario), 5000, 'el botón «Agregar» del comentario');
-        const veces = () => norm(document.body.innerText).split(norm(TEXTO_COMENTARIO)).length - 1;
+        const veces = () => norm(document.body.innerText).split(norm(comentarioDe(p.cierre))).length - 1;
         const antes = veces();
         marcar(b); await sleep(600);
         p.paso++; guardarPlan(p);                       // si el SGD recarga la página al agregar, se continúa en el paso siguiente
@@ -690,7 +726,7 @@ async function continuar() {
 function ejecutar(c) {
     if (corriendo || estado.plan || estado.corrida) return;
     estado.error = ''; estado.resultado = null; estado.cancelado = false; estado.dudaDespacho = false;
-    const p = { cierre: { id: c.id, exp: c.exp, evento: c.evento, emisor: c.emisor, emisorNombre: c.emisorNombre, comuna: c.comuna }, paso: 0, fase: 'corriendo', nav: true };
+    const p = { cierre: { id: c.id, exp: c.exp, evento: c.evento, emisor: c.emisor, emisorNombre: c.emisorNombre, comuna: c.comuna, comentario: c.comentario }, paso: 0, fase: 'corriendo', nav: true };
     guardarPlan(p); log('=== ' + c.exp + ' · ' + c.evento + ' (extensión SGD ' + VERSION + ')');
     // fuera de la bandeja se parte pulsando «Bandeja de entrada» del menú (la página se recarga y el plan sigue)
     if (pagina() !== 'bandeja') {
@@ -887,7 +923,7 @@ function listaHTML(reg) {
     const sel = estado.lista.find(c => c.id === estado.sel);
     if (estado.pest === 'dev') return pestanasHTML() + devueltosHTML(reg);
     if (estado.pest === 'des') return descargadosHTML(reg);
-    let h = pestanasHTML() + '<div class="sub"><span>Cargados en Waze · falta cerrar en el SGD <b>(' + estado.lista.length + ')</b></span></div><div class="lista">';
+    let h = pestanasHTML() + '<div class="sub"><span>Falta cerrar en el SGD <b>(' + estado.lista.length + ')</b></span></div><div class="lista">';
     if (estado.avisoLista) h += '<div class="av err" style="margin:0 0 8px">' + esc(estado.avisoLista) + '</div>';
     if (estado.listaError) h += '<div class="av info" style="margin:0 0 8px">' + esc(estado.listaError) + '</div>';
     if (estado.cancelado) h += '<div class="av info" style="margin:0 0 8px">Cancelado. No se despachó nada; lo que ya quedó escrito en el SGD sigue ahí.</div>';
@@ -896,6 +932,7 @@ function listaHTML(reg) {
         const conf = estado.confirmar === c.id ? '<div class="conf"><span>¿Marcar <b>' + esc(c.exp) + '</b> como cerrado en la web, sin ejecutar nada?</span><button class="btn ok sm" data-a="si-manual" data-id="' + c.id + '">Sí</button><button class="btn sm" data-a="no-manual">No</button></div>' : '';
         return '<div class="row' + (estado.sel === c.id ? ' sel' : '') + '" data-a="fila" data-id="' + c.id + '"><b>' + esc(c.exp) + '</b><span class="pill">' + esc(c.emisor || '—') + '</span>' +
             (c.analista ? '<span class="pill ana" title="Analista asignado">' + esc(c.analista) + '</span>' : '') +
+            (c.modificadoPor ? '<span class="pill w" title="' + esc(c.comentario) + '">modificado → ' + esc(c.modificadoPor) + '</span>' : '') +
             (c.emisorNombre ? '' : '<span class="pill w">sin nombre de emisor</span>') + '<small>' + esc(c.evento) + (c.comuna ? ' · ' + esc(c.comuna) : '') + '</small><small>Emisor: ' + esc(c.emisorNombre || '—') + '</small>' +
             '<div class="ra"><button class="ib play" data-a="play" data-id="' + c.id + '" data-tip="Ejecutar los pasos en el SGD">▶</button><button class="ib hecho" data-a="hecho" data-id="' + c.id + '" data-tip="Ya lo despaché: avisar a la web">✔</button></div>' + conf + '</div>';
     }).join('');
@@ -914,7 +951,7 @@ async function marcarManual(c) {
     else { const l = leerPend(); l.push({ aviso: a, ts: Date.now() }); gset(K_PEND, l.slice(-50)); quitarDeLista(c.id); estado.sel = null; log('sin conexión con la web: aviso guardado para reintentar'); aviso('Sin conexión: el aviso de ' + a.exp + ' quedó guardado y se reintentará solo'); }
 }
 function ejecucionHTML(p) {
-    let h = '<h4>Ejecutando</h4><b>' + esc(p.cierre.exp) + '</b> <span class="pill">' + esc(p.cierre.emisor || '—') + '</span><small style="display:block;color:#566">' + esc(p.cierre.evento) + '</small><ol>';
+    let h = '<h4>Ejecutando</h4><b>' + esc(p.cierre.exp) + '</b> <span class="pill">' + esc(p.cierre.emisor || '—') + '</span><small style="display:block;color:#566">' + esc(p.cierre.evento) + '</small><small style="display:block;color:#566">Comentario: «' + esc(comentarioDe(p.cierre)) + '»</small><ol>';
     h += PASOS.map((s, i) => {
         let c = '', ic = '○';
         if (i < p.paso) { c = 'ok'; ic = '✔'; }
@@ -1317,8 +1354,11 @@ function descargadosHTML(reg) {
 (async function iniciar() {
     montar(); pintar();
     setTimeout(() => { reintentarPendientes().catch(e => log('reintento: ' + e.message)); }, 4000);
-    // Cargar una página del SGD NO consulta la web: se muestra lo guardado. Las listas se piden con «↻ Actualizar» (y, al descargar o despachar, lo necesario).
+    // Las listas se piden con «↻ Actualizar», cuando TÚ refrescas la bandeja o pulsas «Bandeja de entrada» (v1.7) y, al descargar o despachar, lo necesario.
+    // Cargar cualquier otra página del SGD no consulta la web: se muestra lo guardado.
+    vigilarBandeja();
     const corridaPrev = leerCorrida();
+    atenderCargaBandeja();
     if (typeof GM_addValueChangeListener === 'function') {
         GM_addValueChangeListener(K_COLA, () => { pintar(); });
         // si se actualiza en otra pestaña del SGD, esta toma lo mismo sin consultar
