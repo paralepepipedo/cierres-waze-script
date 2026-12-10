@@ -8,7 +8,7 @@
 // @name:he      Cierres Waze
 // @name:it      Cierres Waze
 // @namespace    http://tampermonkey.net/
-// @version      21.1
+// @version      21.3
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB4PSIwIiB5PSI0IiB3aWR0aD0iMjMiIGhlaWdodD0iNTYiIGZpbGw9IiMwMDYzQUYiLz48cmVjdCB4PSIyMyIgeT0iNCIgd2lkdGg9IjQxIiBoZWlnaHQ9IjU2IiBmaWxsPSIjRTcyRTM5Ii8+PHRleHQgeD0iMzIiIHk9IjQzIiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjUiIGZvbnQtd2VpZ2h0PSI3MDAiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiNmZmYiIHN0cm9rZT0iIzNhMGExMCIgc3Ryb2tlLXdpZHRoPSIxLjgiIHBhaW50LW9yZGVyPSJzdHJva2UiPkdHQjwvdGV4dD48L3N2Zz4=
@@ -110,6 +110,7 @@
 // v17.5: MENSAJE DE «SIN UBICAR»: si el nombre del cierre no existe tal cual en Waze pero hay uno más corto contenido en él (p. ej. «Valentina Leppe» / «Pasaje Valentina»), dice «no existe tal cual (parecida: «Valentina Lepe»)» en vez de «no encontré el cruce». Solo cambia el texto.
 // v17.5: CARTEL DE ENVÍO REDISEÑADO (evento, cifras, horario en un bloque) + AVISO DE PERÍODO: si el cierre abarca varios días con un mismo horario y el Período está en «Continuo», avisa con un gráfico (cada día vs continuo, horas de más) y ofrece «Cambiar a «Cada día»».
 // v17.5: «IGNORAR» un tramo (botón 🚫 a la derecha de las acciones del tramo activo): lo da por trabajado sin segmentos, cuenta como listo y habilita «Enviar a la cola». Se repone con «↩ Reponer». El cartel de envío nombra los tramos ignorados.
+// v21.3: EL EVENTO POR ENVIAR SE RECUADRA EN LA LISTA. Mientras el cartel pide pulsar «Enviar», en la pestaña Eventos la tarjeta de ese evento y su opción «Enviar» (menú ⋮) llevan un borde azul segmentado y la lista baja sola hasta ella; si está en otra página de la lista, se recuadra la flecha que lleva hacia allá. Solo visual: no cambia nada de lo que ya hacía.
 // v21.1: PLAN POR TRAMOS: EL AVISO «QUEDAN FUERA DEL TRAMO / SON DE OTRA CALLE» SE REVISA SOLO. Al pulsar «Tomar selección» con segmentos fuera del tramo salía un aviso con «Quitar esos y tomar el resto» y «Tomar igual». Si el analista sacaba a mano esos segmentos DESPUÉS del aviso, el aviso seguía mostrando lo mismo y los dos botones hacían exactamente lo mismo (no había nada que quitar). Ahora el aviso se calcula contra la selección de AHORA: si ya no hay segmentos fuera, desaparece y queda una línea verde «✔ Ya no hay segmentos fuera del tramo»; si todavía hay, los botones traen los números («Quitar esos 3 y tomar 2» / «Tomar los 5 igual»).
 // v21.0: PLAN POR TRAMOS: NOMBRES POR REVISAR. Un nombre mal escrito en el plan («Avda. Idependencia») hacía que 📍 Ubicar dijera «no están cargados» (falso) sin decir cuál de las tres calles fallaba. Ahora: (1) una franja naranja arriba del plan agrupa los nombres que NO existen en el mapa pero se parecen (≥ 80 %, Damerau-Levenshtein: dos letras intercambiadas cuentan como un error) a una calle que SÍ existe y que CRUZA la calle del tramo; un mismo error en varios tramos es UNA fila; «Usar» lo corrige en todos los tramos que lo dicen y «Usar las N sugerencias» corrige todas. (2) El cuadro ✏️ trae la sugerencia escrita (verde), las otras candidatas y la casilla «corregir también en los otros tramos». (3) La calle corregida se ve en verde con un ↺ chico que la deshace. (4) 📍 Ubicar dice QUÉ calle no encuentra y cuál podría ser. (5) «¿Quisiste decir?» del ▶ Play también usa el parecido de letras. Nunca se corrige solo.
 // v20.9: PLAN POR TRAMOS: EL NOMBRE EXACTO TIENE PRIORIDAD. La comparación de nombres acepta que uno esté CONTENIDO en el otro (pensada para «Valentina Leppe» / «Pasaje Valentina»). MEDIDO en Huechuraba: «Av. Huechuraba» contaba como «Santa Marta de Huechuraba» (66 cruces falsos: el tramo se ubicaba 460 m más al sur, con 4 segmentos que no eran) y «Interior Terminal Los Libertadores» contaba como «Av. Los Libertadores» (15 de 38 segmentos eran del terminal). Ahora hay NIVELES, sin quitar nada que antes se encontraba: (1) CRUCES: se prefieren los nodos donde el nombre es EXACTO (o exacto + orientación, «… Oriente») en la calle y en la calle «desde»/«hasta»; si no hay de esos, los que tienen uno exacto; y solo si no hay ninguno, la comparación por contención de siempre. (2) SEGMENTOS DE LA CALLE: dentro del tramo, si hay segmentos de nombre exacto, se descartan los que solo la CONTIENEN en su nombre; si no hay exactos, se dejan todos como antes. (3) VERIFICACIÓN (línea ✔/⚠): el contacto con la calle «desde»/«hasta» exige nombre exacto cuando existe un cruce exacto; si no, contención. Probado contra la versión anterior con 318 tramos reales y generados de 4 zonas.
@@ -24101,8 +24102,58 @@ const _cwEnvQuitar = id => {
         _cwEnvPintar();
     } catch (e) { /* nada */ }
 };
+// ─── [v21.3] EL EVENTO POR ENVIAR SE RECUADRA EN LA LISTA ───────────────────────────────────────────────────────────────────
+// Mientras haya un «AHORA PULSA ENVIAR» pendiente, en la pestaña Eventos la tarjeta de ese evento (y su opción «Enviar» del menú ⋮) lleva un borde azul segmentado y la lista
+// baja sola hasta ella. Si está en otra página de la lista, se recuadra la flecha que lleva hacia allá. Es solo visual: no pulsa nada ni consulta nada.
+// Medido en el editor (10-12-2026, 96 eventos, 30 por página): cada tarjeta lleva el ID de su evento en la «key» de React y la lista completa está en «collection». La página visible se lee del texto «31 - 60 de 96»
+// (el «startIndex» interno de React llega atrasado: con él faltaba una de las flechas).
+let _cwMarcaTimer = null, _cwMarcas = new Set();
+const _cwMarcaVistas = new WeakSet();   // tarjetas hasta las que ya se bajó la lista (una sola vez, para no pelear con el desplazamiento del analista)
+const _cwFibra = e => { const k = e && Object.keys(e).find(x => x.startsWith('__reactFiber')); return k ? e[k] : null; };
+const _cwIdTarjeta = (tarjeta, ids) => { for (let f = _cwFibra(tarjeta), d = 0; f && d < 8; d++, f = f.return) if (f.key != null && ids.has(String(f.key))) return String(f.key); return null; };
+// la lista completa de eventos del panel (React guarda dos copias: se toma la que tiene el total que muestra la pantalla)
+const _cwListaDeEventos = (panel, total) => { for (let f = _cwFibra(panel.querySelector('[class*="mteCollection"]')), d = 0; f && d < 8; d++, f = f.return) for (const x of [f, f.alternate]) { const l = x && x.memoizedProps && x.memoizedProps.collection; if (Array.isArray(l) && l.length === total) return l; } return null; };
+const _cwEnvMarcar = () => {
+    try {
+        const hay = !_cwTrab.activo && !_cwTrab.incompleto && _cwEnvPend.length > 0;   // las mismas condiciones del cartel «AHORA PULSA ENVIAR»
+        const nuevas = new Map();   // elemento a recuadrar → separación del borde
+        const panel = hay && _cwEventosAbierta() ? _wctHote.document.querySelector('#sidepanel-mtes') : null;
+        let primera = null;
+        if (panel) {
+            const ids = new Set(_cwEnvPend.map(p => p.id)), enPagina = new Set();
+            const tarjetas = [...panel.querySelectorAll('[class*="mteItemViewCard"]')];
+            tarjetas.forEach(t => {
+                const id = _cwIdTarjeta(t, ids); if (!id) return;
+                enPagina.add(id); nuevas.set(t, '2px'); if (!primera) primera = t;
+                const enviar = [...t.querySelectorAll('wz-menu-item')].find(m => /^(Enviar|Submit|Envoyer)$/i.test(m.textContent.trim()));
+                if (enviar) nuevas.set(enviar, '-3px');
+            });
+            const paginas = panel.querySelector('[class*="pagination"]'), r = paginas && /(\d+)\s*-\s*(\d+)\D+?(\d+)/.exec(paginas.textContent);   // «31 - 60 de 96»
+            const lista = r ? _cwListaDeEventos(panel, +r[3]) : null;
+            if (lista) ids.forEach(id => {
+                if (enPagina.has(id)) return;
+                const i = lista.findIndex(m => String(m.id) === id); if (i < 0) return;
+                const lado = i < +r[1] - 1 ? 'left' : (i >= +r[2] ? 'right' : '');
+                const icono = lado && paginas.querySelector('.w-icon-chevron-' + lado);
+                const flecha = icono && icono.closest('wz-button');
+                if (flecha) nuevas.set(flecha, '1px');
+            });
+        }
+        _cwMarcas.forEach(e => { if (!nuevas.has(e)) { e.style.removeProperty('outline'); e.style.removeProperty('outline-offset'); if (e.tagName === 'WZ-MENU-ITEM') e.style.removeProperty('display'); } });
+        nuevas.forEach((separacion, e) => {
+            e.style.setProperty('outline', '3px dashed #2196f3', 'important'); e.style.setProperty('outline-offset', separacion, 'important');
+            if (e.tagName === 'WZ-MENU-ITEM') e.style.setProperty('display', 'block', 'important');   // sin esto el borde no se ve en la opción del menú
+        });
+        _cwMarcas = new Set(nuevas.keys());
+        if (primera && !_cwMarcaVistas.has(primera)) { _cwMarcaVistas.add(primera); primera.scrollIntoView({ block: 'center' }); _dg('aviso-enviar', 'evento por enviar recuadrado en la lista'); }
+        // mientras haya algo pendiente se repasa seguido: el analista abre el panel, cambia de página o Waze redibuja la lista
+        if (hay && !_cwMarcaTimer) _cwMarcaTimer = setInterval(_cwEnvMarcar, 700);
+        if (!hay && _cwMarcaTimer) { clearInterval(_cwMarcaTimer); _cwMarcaTimer = null; }
+    } catch (e) { /* el recuadro nunca debe molestar */ }
+};
 const _cwEnvPintar = () => {
     try {
+        _cwEnvMarcar();   // [v21.3] recuadro del evento por enviar en la lista de Waze
         // mientras se aplican los cierres, o si se detuvo o terminó con errores, el cartel de «Enviar» espera
         if (_cwTrab.activo || _cwTrab.incompleto || (!_cwEnvPend.length && !_cwEnvHechos.length)) { if (_cwEnvUI) { _cwEnvUI.host.remove(); _cwEnvUI = null; } return; }
         if (!_cwEnvUI) {
