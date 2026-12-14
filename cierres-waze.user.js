@@ -8,7 +8,7 @@
 // @name:he      Cierres Waze
 // @name:it      Cierres Waze
 // @namespace    http://tampermonkey.net/
-// @version      22.0
+// @version      22.3
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB4PSIwIiB5PSI0IiB3aWR0aD0iMjMiIGhlaWdodD0iNTYiIGZpbGw9IiMwMDYzQUYiLz48cmVjdCB4PSIyMyIgeT0iNCIgd2lkdGg9IjQxIiBoZWlnaHQ9IjU2IiBmaWxsPSIjRTcyRTM5Ii8+PHRleHQgeD0iMzIiIHk9IjQzIiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjUiIGZvbnQtd2VpZ2h0PSI3MDAiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiNmZmYiIHN0cm9rZT0iIzNhMGExMCIgc3Ryb2tlLXdpZHRoPSIxLjgiIHBhaW50LW9yZGVyPSJzdHJva2UiPkdHQjwvdGV4dD48L3N2Zz4=
@@ -8011,6 +8011,21 @@ const CSVtoArray=text=>{
 const _wme = { segs:new Map(), adresses:new Map(), sel:{ ids:[], objectType:'none' },
                centre:null, zoom:null, ext:null, vp:null,
                rc:null, rcLisible:false, tc:[], mte:[], locale:'', region:'' };
+// [v22.1] La lista de eventos que entrega Waze depende de lo que se ve en el mapa: al moverlo, el evento ELEGIDO podía desaparecer de ella y el PASO 1 quedaba trabado.
+// Mientras siga elegido en la extensión, se conserva en la lista (salvo que el analista haya dicho que lo borró).
+let _mteLista = [];
+Object.defineProperty(_wme, 'mte', { enumerable: true, configurable: true,
+    get: () => _mteLista,
+    set: l => {
+        let lista = Array.isArray(l) ? l : [];
+        try {
+            const id = String((document.getElementById('wct-mtesel') || {}).value || '');
+            if (id && id !== 'cw-volver' && !/^-?\d+$/.test(id) && !lista.some(m => String(m.id) === id) && !_cwEsBorrado(id)) {
+                const ev = _mteLista.find(m => String(m.id) === id); if (ev) lista = [...lista, ev];
+            }
+        } catch (e) { /* aún no está todo cargado */ }
+        _mteLista = lista;
+    } });
 let _wmeGen = 0;
 const _wmeCarte = async () => {
     try{
@@ -12826,11 +12841,14 @@ const _cwPaso1 = async () => {
         const mteId = sel.value, ev = (_wme.mte || []).find(m => String(m.id) === String(mteId)); if (!ev) return;
         _cwCargando(true);
         const usuario = await _cwUsuario();
-        const r = await _cwPedir('/api/extension/buscar', { usuario, evento: ev.names?.[0]?.value || '', ini: _evFecha(ev.startDate)?.d || '', fin: _evFecha(ev.endDate)?.d || '' });
+        let comunaEv = ''; try { const ci = await _cwCiudadDe(ev.cityId); comunaEv = ci ? ci.n : ''; } catch (e) { /* sin comuna */ }
+        const r = await _cwPedir('/api/extension/buscar', { usuario, evento: ev.names?.[0]?.value || '', comuna: comunaEv, ini: _evFecha(ev.startDate)?.d || '', fin: _evFecha(ev.endDate)?.d || '' });
         if (turno !== _cwTurno || sel.value !== mteId) return;          // eligió otro evento mientras se consultaba
         _cwCargando(false);
         if (!r) { showToast('Cierres WAZE: no se pudo consultar la web; escribe la descripción a mano', 4500, '#f57c00'); return; }
         if (!r.analista) { showToast(`Cierres WAZE: tu usuario de Waze (${usuario || 'sin leer'}) no está registrado en la web`, 5500, '#f57c00'); return; }
+        // [v22.1] mismo nombre pero de otra comuna: no se rellena solo (tampoco con la web anterior, que no filtra por comuna)
+        if (r.cierre && comunaEv && _cwComunas(r.cierre.comuna).length && !_cwComunas(r.cierre.comuna).some(x => _cwMismaComuna(x, comunaEv))) { r.cierre = null; r.motivo = 'sin_coincidencia'; }
         if (r.cierre) { _cwPonerDescripcion(r.cierre); showToast('Cierres WAZE: descripción completada (expediente ' + r.cierre.exp + ')', 3000, '#2e7d32'); return; }
         if (!(r.candidatos || []).length) { showToast('Cierres WAZE: no tienes cierres pendientes asignados en la web', 4500, '#f57c00'); return; }
         _cwListaMostrar(r.candidatos, r.motivo);
@@ -12984,14 +13002,56 @@ const _cwBotonModo = modo => {   // 'recargar' (↻), 'crear' (➕ Crear evento)
     else { b.textContent = '↻'; b.title = 'Volver a leer tus cierres de la web'; b.style.fontSize = '14px'; b.className = 'wct-btn wct-btn-neutral wct-btn-sm'; }
     try { _cwPaso1Nuevo(); } catch (e) { /* nada */ }
 };
-// evento de Waze que corresponde a un cierre: mismo nombre (Waze lo corta) y fechas que se cruzan
-const _cwMteDe = c => {
-    const n = _cwNorm(c.evento); if (!n) return null;
-    return (_wme.mte || []).find(ev => {
+// [v22.1] Evento de Waze que corresponde a un cierre. Antes bastaba el nombre y las fechas: con varios cierres llamados igual en comunas distintas se enlazaba el evento de OTRA comuna.
+// Ahora, para enlazarlo solo: (1) nombre y fechas, (2) la misma comuna y (3) que en la web no sea de otro cierre. Si el cierre ya está ligado a ese evento por su identificador, no hace falta la comuna.
+const _cwMtePorNombre = c => {   // mismo nombre (Waze lo corta) y fechas que se cruzan
+    const n = _cwNorm(c && c.evento); if (!n) return [];
+    return (_wme.mte || []).filter(ev => {
         const m = _cwNorm(ev.names?.[0]?.value); if (!m || !(n === m || n.startsWith(m) || m.startsWith(n))) return false;
         const i = _evFecha(ev.startDate), f = _evFecha(ev.endDate);
         return !c.iniF || !i || !f || (i.d <= (c.finF || c.iniF) && f.d >= c.iniF);
-    }) || null;
+    });
+};
+const _CW_CONF_K = 'cw_ev_confirmados';   // eventos que el analista confirmó a mano (cuando no se pudo leer la comuna)
+const _cwConfirmados = () => { try { const v = GM_getValue(_CW_CONF_K, {}); return v && typeof v === 'object' ? v : {}; } catch (e) { return {}; } };
+const _cwConfirmar = (c, ev) => { try { const o = _cwConfirmados(); o[String(c.id)] = String(ev.id); GM_setValue(_CW_CONF_K, o); } catch (e) { /* sin almacenamiento */ } };
+const _cwComunas = t => String(t || '').split(/\s*(?:,|;|\/|\sy\s)\s*/i).filter(x => x.trim());
+// tipo: 'mio' · 'ajeno' (en la web es de otro cierre) · 'otra' (otra comuna) · 'sin' (no se pudo comparar la comuna)
+const _cwMteClasificar = async (ev, c) => {
+    const id = _cwSinPrefijo(ev.id), es = x => !!x && x !== 'sin-id' && _cwSinPrefijo(x) === id;
+    const leer = async () => { try { const ci = await _cwCiudadDe(ev.cityId); return ci ? ci.n : ''; } catch (e) { return ''; } };
+    let comuna = await leer();
+    for (let k = 0; k < 3 && !comuna && ev.cityId != null; k++) { await _cwEspera(700); comuna = await leer(); }   // Waze puede tardar en entregar la ciudad
+    const r = (tipo, duenio) => ({ ev, tipo, comuna, duenio: duenio || null });
+    if (es(c.enlazado && c.enlazado.id)) return r('mio');
+    const duenio = (c.ajenos || []).find(a => es(a.ew));
+    if (duenio) return r('ajeno', duenio);
+    const local = _cwCreadoLocal(c.id);
+    if (es(local && local.id) || es(c.eventoCreado && c.eventoCreado.id) || es(_cwConfirmados()[String(c.id)])) return r('mio');
+    const comunas = _cwComunas(c.comuna);
+    if (!comuna || !comunas.length) return r('sin');
+    return r(comunas.some(x => _cwMismaComuna(x, comuna)) ? 'mio' : 'otra');
+};
+const _cwMteBuscar = async (c, parecidos) => {
+    const l = [];
+    for (const ev of (parecidos || _cwMtePorNombre(c))) l.push(await _cwMteClasificar(ev, c));
+    const mio = l.find(x => x.tipo === 'mio');
+    return { ev: mio ? mio.ev : null, otros: l.filter(x => x.tipo !== 'mio') };
+};
+const _cwMteDe = async c => (await _cwMteBuscar(c)).ev;
+const _cwAjenosTxt = otros => {
+    const l = (otros || []).filter(x => x.tipo !== 'sin'); if (!l.length) return '';
+    return 'Hay un evento con este nombre ' + l.slice(0, 2).map(x => (x.comuna ? 'en ' + x.comuna : 'de otro cierre') + (x.duenio && x.duenio.exp ? ' (' + x.duenio.exp + ')' : '')).join(' y ') + ', no es el tuyo.';
+};
+// no se pudo leer la comuna: decide el analista
+const _cwPreguntarEvento = async (x, c, turno) => {
+    const nom = x.ev.names?.[0]?.value || String(x.ev.id);
+    const k = await _cwCartelElegir({ tipo: 'aviso', icono: '⚠', titulo: '¿Es este el evento de tu cierre?', bloques: [
+        { t: 'lead', txt: 'En Waze hay un evento **' + nom + '** con las mismas fechas, pero no pude leer su comuna' + (c.comuna ? ' (tu cierre es de **' + c.comuna + '**)' : '') + '.' },
+        { t: 'nota', txt: 'Revísalo en la pestaña Eventos antes de usarlo.' } ],
+        botones: [{ k: 'no', txt: 'No es el mío', cls: 'sec' }, { esp: true }, { k: 'si', txt: 'Usar ese evento', cls: 'pri' }] });
+    if (k !== 'si' || turno !== _cwVigilando || _cwElegido !== c) return false;
+    _cwConfirmar(c, x.ev); _cwEnlazar(x.ev, c); _cwVigilarHabilitado(x.ev, c); return true;
 };
 // [v14] última lista recibida de la web, guardada en el navegador (se muestra al instante y se actualiza por detrás)
 const _cwCacheLeer = () => { try { const c = GM_getValue('cw_cache_lista', null); return (c && c.usuario && Array.isArray(c.candidatos) && Date.now() - c.ts < 86400000) ? c : null; } catch (e) { return null; } };
@@ -13076,6 +13136,7 @@ var _cwModLeyendo = false, _cwModBorrando = false;
 var _cwModGuardar = null, _cwModGuardarT = null;   // borrado hecho en el editor y aún sin guardar: { total, hechos, antes, despues, t0, puede }
 var _cwModSel = null;                      // { ev, item, centro, grupos, marcadas:Set, estado:'leyendo'|'lista'|'error', msg, borrados:Set }
 var _cwModWebLista = [];                   // eventos con modificación pendiente que manda la web
+var _cwModMarcas = new Map();              // [v22.1] id de evento → { mio: cierre asignado, otra: { c, tipo, comuna } } (mismo nombre y fechas)
 var _cwModBorrados = new Set();            // ids de cierres que ya se borraron en el editor (sin guardar): la web los sigue mostrando hasta que se guarde
 const _CW_ICO = {
     pin:   '<svg class="wct-mi" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a7 7 0 0 0-7 7c0 5 7 13 7 13s7-8 7-13a7 7 0 0 0-7-7Zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5Z"/></svg>',
@@ -13129,30 +13190,67 @@ const _cwModoIr = async m => {
 // ═══════════════════════════════════════════════════════════════════════════
 const _cwModFecha = f => f ? f.slice(8, 10) + '-' + f.slice(5, 7) : '';
 // lista del selector: primero lo que la web dice que cambió, después los eventos de Waze
+// [v22.2] señal de que sigue trabajando: rueda, paso actual y segundos transcurridos
+let _cwModTurnoLista = 0, _cwModReloj = null;
+const _cwModAvance = (paso, t0) => {
+    if (_cwModReloj) { clearInterval(_cwModReloj); _cwModReloj = null; }
+    const ico = $id('wct-mod-recargar')?.querySelector('svg'); ico?.classList.toggle('wct-girar', !!paso);
+    const tx = $id('wct-mod-ayuda'); if (!tx || !paso) return;
+    tx.innerHTML = '<span style="display:flex;align-items:center;gap:6px;font-weight:600;color:#1565c0"><span class="wct-cw-gira"></span><span></span></span>';
+    const eti = tx.firstChild.lastChild, pintar = () => { eti.textContent = paso + ' ' + Math.round((Date.now() - t0) / 1000) + ' s'; };
+    pintar(); _cwModReloj = setInterval(pintar, 1000);
+};
 const _cwModListar = async () => {
     const sel = $id('wct-mod-sel'); if (!sel) return;
+    const turno = ++_cwModTurnoLista, t0 = Date.now(), paso = txt => { if (turno === _cwModTurnoLista) _cwModAvance(txt, t0); };
+    try {
     sel.disabled = true; sel.innerHTML = '<option value="">— Cargando eventos… —</option>';
+    paso('Leyendo los eventos de Waze…');
     const usuario = await _cwUsuario();
     try { await _eventosCargar(true, true); } catch (e) { /* se usa la lista que haya */ }
+    paso('Consultando Cierres WAZE…');
     let web = [];
     try { const r = await _cwPedir('/api/extension/modificables', { usuario }); if (r && Array.isArray(r.eventos)) web = r.eventos; } catch (e) { /* sin web */ }
     _cwModWebLista = web;
-    _cwModPintarSelect();
-    sel.disabled = false;
+    let asignados = [];
+    try { const r = await _cwPedir('/api/extension/buscar', { usuario }); if (r && Array.isArray(r.candidatos)) asignados = r.candidatos; } catch (e) { /* sin web */ }
+    paso('Buscando tus cierres entre los eventos…');
+    try { _cwModMarcas = await _cwModMarcar(asignados); } catch (e) { _cwModMarcas = new Map(); log('marcar eventos asignados: ' + e.message); }
+    paso(''); _cwModPintarSelect();
+    } finally {
+        if (turno === _cwModTurnoLista) { if (_cwModReloj) _cwModAvance(''); sel.disabled = false; }
+    }
 };
+// [v22.1] qué eventos de Waze se llaman como un cierre asignado y pendiente, y si de verdad son suyos (misma comuna)
+const _cwModMarcar = async asignados => {
+    const m = new Map();
+    for (const c of asignados) for (const ev of _cwMtePorNombre(c)) {
+        const r = await _cwMteClasificar(ev, c), k = String(ev.id), x = m.get(k) || {};
+        if (r.tipo === 'mio') { if (!x.mio) x.mio = c; } else if (!x.otra) x.otra = { c, tipo: r.tipo, comuna: r.comuna };
+        m.set(k, x);
+    }
+    return m;
+};
+const _cwModSufijo = x => !x || x.mio || !x.otra ? '' : x.otra.tipo === 'sin' ? ' — mismo nombre que tu cierre (comuna sin leer)'
+    : x.otra.comuna && !_cwComunas(x.otra.c.comuna).some(k => _cwMismaComuna(k, x.otra.comuna)) ? ' — mismo nombre, otra comuna (' + x.otra.comuna + ')' : ' — mismo nombre, de otro cierre';
 const _cwModPintarSelect = () => {
     const sel = $id('wct-mod-sel'); if (!sel) return;
     const previo = sel.value;
     const web = _cwModWebLista.map((it, i) => ({ it, i })).sort((a, b) => String(b.it.iniF || '').localeCompare(String(a.it.iniF || '')) || String(b.it.finF || '').localeCompare(String(a.it.finF || ''))).map(({ it, i }) => `<option value="w:${i}">${escHtml(it.evento)} · ${escHtml(it.comuna || '')} · ${escHtml(it.fechas || '')}${it.reemplazaT ? ' · reemplaza ' + escHtml(it.reemplazaT) : ''}</option>`).join('');
     const ord = ev => { const i = _evFecha(ev.startDate), f = _evFecha(ev.endDate); return [i ? i.d + ' ' + (i.h || '00:00') : '', f ? f.d + ' ' + (f.h || '00:00') : '']; };
-    const mte = (_wme.mte || []).slice().sort((a, b) => { const x = ord(a), y = ord(b); return y[0].localeCompare(x[0]) || y[1].localeCompare(x[1]) || String(a.names?.[0]?.value || '').localeCompare(String(b.names?.[0]?.value || ''), 'es'); })   // lo más reciente primero, como en la web
-        .map(ev => `<option value="m:${escHtml(String(ev.id))}">${escHtml(ev.names?.[0]?.value || String(ev.id))}${_evRango(ev) ? ' · ' + escHtml(_evRango(ev)) : ''}</option>`).join('');
+    const ordenados = (_wme.mte || []).slice().sort((a, b) => { const x = ord(a), y = ord(b); return y[0].localeCompare(x[0]) || y[1].localeCompare(x[1]) || String(a.names?.[0]?.value || '').localeCompare(String(b.names?.[0]?.value || ''), 'es'); });   // lo más reciente primero, como en la web
+    const deWeb = new Set(_cwModWebLista.map(it => _cwSinPrefijo(it.eventoId)));
+    const esMio = ev => !!_cwModMarcas.get(String(ev.id))?.mio && !deWeb.has(_cwSinPrefijo(ev.id));
+    const opcion = (ev, extra) => `<option value="m:${escHtml(String(ev.id))}">${escHtml(ev.names?.[0]?.value || String(ev.id))}${_evRango(ev) ? ' · ' + escHtml(_evRango(ev)) : ''}${escHtml(extra)}</option>`;
+    const mios = ordenados.filter(esMio).map(ev => { const c = _cwModMarcas.get(String(ev.id)).mio; return opcion(ev, ' · tu cierre' + (c.expT ? ' ' + c.expT : '') + (c.comuna ? ' · ' + c.comuna : '')); }).join('');
+    const mte = ordenados.filter(ev => !esMio(ev)).map(ev => opcion(ev, _cwModSufijo(_cwModMarcas.get(String(ev.id))))).join('');
     sel.innerHTML = '<option value="">— Elige el evento que cambió —</option>'
+        + (mios ? '<optgroup label="Tu cierre asignado ya tiene evento en Waze">' + mios + '</optgroup>' : '')
         + (web ? '<optgroup label="Con una modificación pendiente (de la web)">' + web + '</optgroup>' : '')
         + (mte ? '<optgroup label="Eventos de Waze que ve el editor">' + mte + '</optgroup>' : '');
     if (previo && [...sel.options].some(o => o.value === previo)) sel.value = previo;
     const tx = $id('wct-mod-ayuda');
-    if (tx) tx.textContent = _cwModWebLista.length ? 'Los primeros son los eventos que ya cargaste y la web dice que cambiaron. En cada grupo, el más reciente primero.' : 'Elige un evento de Waze, el más reciente primero. (La web no tiene modificaciones pendientes para ti.)';
+    if (tx) tx.textContent = mios ? 'Arriba está el evento de tu cierre asignado.' : _cwModWebLista.length ? 'Los primeros son los eventos que ya cargaste y la web dice que cambiaron. En cada grupo, el más reciente primero.' : 'Elige un evento de Waze, el más reciente primero. (La web no tiene modificaciones pendientes para ti.)';
 };
 const _cwModElegir = async () => {
     const sel = $id('wct-mod-sel'); if (!sel) return;
@@ -13167,16 +13265,33 @@ const _cwModElegir = async () => {
     if (v.startsWith('w:')) {
         item = _cwModWebLista[Number(v.slice(2))] || null;
         if (item && item.eventoId) ev = (_wme.mte || []).find(m => String(m.id) === String(item.eventoId)) || await _cwEventoPorId(item, item.eventoId);
-        if (item && !ev) ev = _cwMteDe({ evento: item.evento, iniF: item.iniF, finF: item.finF });
+        if (item && !ev) ev = await _cwMteDe({ id: item.id, evento: item.evento, comuna: item.comuna, iniF: item.iniF, finF: item.finF });
     } else ev = (_wme.mte || []).find(m => String(m.id) === v.slice(2)) || null;
     if (!ev) {
         _cwModSel = { ev: null, item, estado: 'error', msg: 'No encuentro ese evento en la lista de Waze. Pulsa el botón de recargar de arriba; si sigue sin salir, acércate a la comuna del evento.' };
         _cwModPintar(); return;
     }
-    _cwModEnlazar(ev, item);
-    _cwModSel = { ev, item, centro: null, grupos: [], marcadas: new Set(), estado: 'leyendo', msg: '' };
-    _cwModPintar(); _cwModoShow('wct-mod-hor-box', true);
+    const marca = item ? null : _cwModMarcas.get(String(ev.id));
+    const cierre = marca && marca.mio || null, ajeno = marca && !marca.mio && marca.otra || null;
+    _cwModSel = null;   // que el horario del evento anterior no se copie a este
+    if (!ajeno) _cwModEnlazar(ev, item);   // mismo nombre que un cierre tuyo pero de otra comuna: se muestra, pero no queda listo para agregar calles
+    _cwModSel = { ev, item, cierre, ajeno, centro: null, grupos: [], marcadas: new Set(), estado: 'leyendo', msg: '' };
+    if (cierre) _cwModAdjuntar(cierre);
+    _cwModPintar(); _cwModoShow('wct-mod-hor-box', !cierre && !ajeno);
     _cwModLeer(true).catch(e => { if (_cwModSel) { _cwModSel.estado = 'error'; _cwModSel.msg = e.message; _cwModPintar(); } });
+};
+// [v22.1] el evento es el de un cierre asignado: se cargan sus calles (plan), su descripción y su horario, como al elegirlo en «Cierre de la web»
+const _cwModAdjuntar = c => {
+    _cwElegido = c; _cwCierreSel = c.id;
+    _cwPonerDescripcion(c);
+    _cwPonerPeriodo(c);
+    _cwPeriodoElegir('wct-tab-cont');
+    try { _cwActualizarBloqueo(); _cwPaso2Estado(); } catch (e) { /* nada */ }
+};
+// «Crear mi evento»: pasa a «Cierre de la web» y deja elegido ese cierre
+const _cwModCrearMio = async c => {
+    await _cwModoIr('web'); if (_cwModo !== 'web') return;
+    try { sessionStorage.setItem('cw_reeleccion', JSON.stringify({ cid: c.id, ts: Date.now() })); } catch (e) { /* sin almacenamiento: se elige a mano */ }
 };
 // deja el evento elegido en la extensión (como si se hubiera elegido a mano en la lista de Waze)
 const _cwModEnlazar = (ev, item) => {
@@ -13200,7 +13315,8 @@ const _cwModLeer = async (alComuna) => {
     try {
         await _wmeCarte();
         vol = _wme.centre ? { lon: _wme.centre.lon, lat: _wme.centre.lat, z: _wme.zoom } : null;
-        let c = alComuna && S.item && S.item.comuna ? _comunaCentro(S.item.comuna) : null;
+        const comunaDe = (S.item && S.item.comuna) || (S.cierre && S.cierre.comuna) || '';
+        let c = alComuna && comunaDe ? _comunaCentro(comunaDe) : null;
         if (c) { await sdk.Map.setMapCenter({ lonLat: { lon: c.lon, lat: c.lat }, zoomLevel: 14 }); await _cwModoEsperar(1200); await _wmeCarte(); }
         const ce = _wme.centre; if (!ce) throw new Error('no pude leer dónde está el mapa');
         S.centro = { lon: ce.lon, lat: ce.lat };
@@ -13240,7 +13356,7 @@ const _cwModLeer = async (alComuna) => {
         else if (vol) { try { await sdk.Map.setMapCenter({ lonLat: { lon: vol.lon, lat: vol.lat }, zoomLevel: vol.z }); } catch (e) { /* nada */ } }
         _cwModLeyendo = false; _colaPrepFin(); _cwModPintar();
     }
-    if (S === _cwModSel && S.estado === 'lista') _cwModTomarVigente(S);
+    if (S === _cwModSel && S.estado === 'lista' && !S.ajeno) _cwModTomarVigente(S);
 };
 // [v22.0] la descripción que ya tienen los cierres del evento (la que más se repite)
 const _cwModDescripcion = filas => {
@@ -13261,7 +13377,7 @@ const _cwModHorario = filas => {
 const _cwModTomarVigente = S => {
     const d = $id('wct-reason');
     if (d && !d.value.trim()) { d.value = S.descripcion || S.ev.names?.[0]?.value || ''; d.dispatchEvent(new Event('input', { bubbles: true })); }
-    if (S.horario && document.querySelector('#wct-mod-hor .wct-tab.on')?.dataset.h !== 'otro') _cwHorario(S.horario);
+    if (!S.cierre && S.horario && document.querySelector('#wct-mod-hor .wct-tab.on')?.dataset.h !== 'otro') _cwHorario(S.horario);   // con un cierre asignado manda su horario
     _cwModHorInfo();
 };
 const _cwModHorInfo = () => {
@@ -13294,6 +13410,31 @@ const _cwModResumen = fs => {
     const ini = fs.map(f => String(f.startDate || '').slice(0, 10)).filter(Boolean).sort()[0], fin = fs.map(f => String(f.endDate || '').slice(0, 10)).filter(Boolean).sort().pop();
     return ini ? (ini === fin ? _cwModFecha(ini) : _cwModFecha(ini) + ' al ' + _cwModFecha(fin)) : '';
 };
+// [v22.1] mismo nombre que un cierre tuyo pero no es suyo: se avisa y se ofrece crear el propio
+const _cwModAvisoHtml = S => {
+    const a = S.ajeno; if (!a) return '';
+    const exp = a.c.expT ? ' (' + escHtml(a.c.expT) + ')' : '';
+    const txt = a.tipo === 'sin'
+        ? 'Se llama como tu cierre' + exp + ', pero no pude leer su comuna. Si es el de tu cierre, pulsa «Es mi evento».'
+        : 'Se llama como tu cierre' + exp + ', pero es ' + (a.comuna ? 'de <b>' + escHtml(a.comuna) + '</b>' : 'de otro cierre') + (a.c.comuna ? ' y el tuyo es de <b>' + escHtml(a.c.comuna) + '</b>' : '') + '. No agregues tus calles aquí.';
+    return '<div class="wct-ficha" style="border:2px solid #e65100;background:#fff3e0;color:#4e342e;margin-top:8px"><b class="wct-ficha-n" style="color:#bf360c">NO ES TU EVENTO</b>'
+        + '<div class="wct-ficha-m" style="color:#4e342e">' + txt + '</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'
+        + (a.tipo === 'sin' ? '<button type="button" id="wct-mod-mio" class="wct-btn wct-btn-sm">Es mi evento</button>' : '')
+        + '<button type="button" id="wct-mod-crear" class="wct-btn wct-btn-sm">' + _CW_ICO.plus + 'Crear mi evento</button>'
+        + '<button type="button" id="wct-mod-igual" class="wct-btn wct-btn-neutral wct-btn-sm">Modificar este evento igual</button></div></div>';
+};
+// [v22.1] las calles del cierre asignado, para ubicarlas también con el Método 1 (con el Método 2 están en el plan de carga)
+const _cwModCallesHtml = S => {
+    const c = S.cierre; if (!c) return '';
+    const tramos = (_plan && _plan.c.id === c.id) ? _plan.p.tramos : ((c.plan && c.plan.tramos) || []);
+    let h = '<div class="wct-section" style="margin-top:10px">Calles de tu cierre</div>';
+    if (!tramos.length) return h + '<div style="font-size:.917em;color:var(--wct-text2)">La web no tiene calles registradas para este cierre.</div>';
+    if (_planMetodo) return h + '<div style="font-size:.917em;color:var(--wct-text2)">Método 2 encendido: sigue el plan de carga de abajo. Para hacerlo a mano, apaga «Método 2 · por tramos».</div>';
+    return h + '<div class="wct-fv-caja">' + tramos.map(t => t.libre
+        ? '<div class="wct-fv"><div class="wct-sp"><b>' + escHtml(t.calle || t.libre) + '</b></div></div>'
+        : '<div class="wct-fv"><div class="wct-sp"><b>' + escHtml(_planTramoTxt(t)) + '</b><small>' + escHtml((t.desde || '…') + ' → ' + (t.hasta || '…')) + '</small></div>'
+            + '<button type="button" class="wct-btn wct-btn-neutral wct-btn-sm" data-ubicar="' + escHtml(String(t.id)) + '" title="Ubicar este tramo en el mapa y dejarlo seleccionado">' + _CW_ICO.pin + 'Ubicar</button></div>').join('') + '</div>';
+};
 // dibuja el detalle del modo (ficha, qué cambió, lo vigente)
 const _cwModPintar = () => {
     const cont = $id('wct-mod-det'); if (!cont) return;
@@ -13312,10 +13453,11 @@ const _cwModPintar = () => {
     if (ev) {
         const nom = ev.names?.[0]?.value || String(ev.id);
         const n = S.grupos ? S.grupos.reduce((a, g) => a + g.filas.length, 0) : 0;
-        h += `<div class="wct-ficha"><b class="wct-ficha-n">${escHtml(nom)}</b>${it ? ' <span class="wct-src-queued" style="margin-inline-start:6px">cargado</span>' : ''}`
+        h += `<div class="wct-ficha"><b class="wct-ficha-n">${escHtml(nom)}</b>${it ? ' <span class="wct-src-queued" style="margin-inline-start:6px">cargado</span>' : ''}${S.cierre ? ' <span class="wct-src-queued" style="margin-inline-start:6px">tu cierre ' + escHtml(S.cierre.expT || '') + '</span>' : ''}`
             + `<div class="wct-ficha-m">${it ? escHtml(it.expT || '') + (it.reemplazaT ? ' · reemplaza a <b>' + escHtml(it.reemplazaT) + '</b>' : '') + ' · ' : ''}${escHtml(_evRango(ev))}</div>`
             + (S.estado === 'lista' ? `<div class="wct-ficha-m">${S.grupos.length} calles · ${n} cierres vigentes</div>` : '') + '</div>';
     } else if (S.msg) h += `<div class="wct-ficha" style="border-color:#e65100;color:#bf360c">${escHtml(S.msg)}</div>`;
+    h += _cwModAvisoHtml(S) + _cwModCallesHtml(S);
     if (it && Array.isArray(it.cambios) && it.cambios.length) {
         h += `<div class="wct-section" style="margin-top:10px">Qué cambió${it.reemplazaT ? ' · ' + escHtml(it.reemplazaT) + ' frente a ' + escHtml(it.expT || '') : ''}</div>`;
         h += it.cambios.map(c => { const k = c.t === 'mas' ? ['mas', '#2e7d32', _CW_ICO.plus, 'agregar'] : c.t === 'menos' ? ['menos', '#c62828', _CW_ICO.minus, 'quitar'] : ['cam', '#e65100', _CW_ICO.clock, 'cambiar'];
@@ -13325,7 +13467,7 @@ const _cwModPintar = () => {
     if (ev) {
         h += `<div class="wct-section" style="margin-top:10px;display:flex;align-items:center;gap:6px">Lo vigente en Waze${S.estado === 'lista' ? ' · ' + S.grupos.length + ' calles' : ''}`
             + `<button type="button" id="wct-mod-releer" class="wct-btn wct-btn-neutral wct-btn-sm" style="margin-inline-start:auto" title="Volver a leer lo vigente (en la zona donde está el mapa)"${_cwModLeyendo || _cwModBorrando || _cwModGuardar ? ' disabled' : ''}>${_CW_ICO.refresh}</button></div>`;
-        if (S.estado === 'leyendo') h += '<div style="font-size:.917em;color:var(--wct-text2);padding:4px 0">Leyendo los cierres del evento…</div>';
+        if (S.estado === 'leyendo') h += '<div style="display:flex;align-items:center;gap:6px;font-size:.917em;font-weight:600;color:#1565c0;padding:4px 0"><span class="wct-cw-gira"></span>Leyendo los cierres del evento…</div>';
         else if (S.estado === 'error') h += `<div style="font-size:.917em;color:#c62828;padding:4px 0">${escHtml(S.msg)}</div>`;
         else if (!S.grupos.length) h += '<div style="font-size:.917em;color:var(--wct-text2);padding:4px 0">Este evento no tiene cierres vigentes en la zona leída. Si sus calles están lejos, lleva el mapa hasta allá y pulsa el botón de volver a leer.</div>';
         else {
@@ -13690,7 +13832,7 @@ const _cwPropioRecuperar = async () => {
     let ev = null;
     for (let i = 0; i < espera && !ev; i++) {
         try { const l = (await sdk.DataModel.MajorTrafficEvents.getAll()) || []; if (l.length) _wme.mte = l; } catch (e) { /* aún no */ }
-        ev = _cwMteDe(c); if (!ev) await _cwEspera(1000);
+        ev = await _cwMteDe(c); if (!ev) await _cwEspera(1000);
     }
     if (ev) { _cwEnlazar(ev, c); _cwVigilarHabilitado(ev, c); }
     else if (_cwCreadoLocal(c.id)) { _cwBotonModo('enlazar'); _cwEstado('Todavía no veo el evento «' + c.evento + '» en Waze. Si ya lo guardaste, pulsa «Enlazar».', '#e65100'); }
@@ -13719,6 +13861,16 @@ const _cwModosIniciar = () => {
         const S = _cwModSel; if (!S) return;
         const ck = e.target.closest('.wct-ck'); if (ck && !_cwModBorrando) { const k = ck.dataset.g; if (S.marcadas.has(k)) S.marcadas.delete(k); else S.marcadas.add(k); _cwModPintar(); return; }
         const ir = e.target.closest('[data-ir]'); if (ir) { _cwModIrCalle(ir.dataset.ir).catch(x => log('ir: ' + x.message)); return; }
+        const ub = e.target.closest('[data-ubicar]');
+        if (ub) { const t = _plan && _plan.p.tramos.find(x => String(x.id) === ub.dataset.ubicar); if (t) _planUbicar(t.id).catch(x => log('ubicar: ' + x.message)); return; }
+        if (S.ajeno && e.target.closest('#wct-mod-crear')) { _cwModCrearMio(S.ajeno.c).catch(x => log('crear mi evento: ' + x.message)); return; }
+        if (S.ajeno && e.target.closest('#wct-mod-mio')) { const c = S.ajeno.c; _cwConfirmar(c, S.ev); const m = _cwModMarcas.get(String(S.ev.id)); if (m) m.mio = c; _cwModPintarSelect(); _cwModElegir().catch(x => log('modificar evento: ' + x.message)); return; }
+        if (S.ajeno && e.target.closest('#wct-mod-igual')) {
+            if (_cwModoOcupado()) return;
+            S.ajeno = null; _cwModEnlazar(S.ev, S.item); _cwModoShow('wct-mod-hor-box', true);
+            if (S.estado === 'lista') _cwModTomarVigente(S);
+            _cwModPintar(); return;
+        }
         if (e.target.closest('#wct-mod-borrar')) { _cwModBorrar().catch(x => { _cwModBorrando = false; _colaPrepFin(); log('borrar: ' + x.message); showToast('No pude borrar: ' + x.message, 6000, '#c62828'); }); return; }
         if (e.target.closest('#wct-mod-cancelar')) { _cwModCancelarBorrado().catch(x => log('cancelar borrado: ' + x.message)); return; }
         if (e.target.closest('#wct-mod-releer')) { if (!_cwModoOcupado()) _cwModLeer(false).catch(x => { S.estado = 'error'; S.msg = x.message; _cwModPintar(); }); }
@@ -13752,17 +13904,22 @@ const _cwElegirCierre = async () => {
     { const cp = $id('wct-cw-copiar'); if (cp) cp.style.display = 'none'; }   // registro anterior: se oculta al elegir otro cierre
     _cwAbrirEventos();   // elegir un cierre abre la pestaña Eventos del editor (como hacía ↻), solo si no está abierta
     if (!_cwSinComuna) _irAComuna(c.comuna).catch(() => {});   // [v17.5] el mapa va a la comuna del cierre
-    const ev = _cwMteDe(c);
-    if (ev) { _cwEnlazar(ev, c); _cwVigilarHabilitado(ev, c); return; }
-    // aún sin evento en Waze: si había otro evento enlazado (del cierre anterior) se suelta antes de llenar nada
+    const turno = _cwVigilando, parecidos = _cwMtePorNombre(c);   // [v22.1] se toman antes de soltar nada
+    // si había otro evento enlazado (del cierre anterior) se suelta antes de buscar y de llenar nada
     { const ms = $id('wct-mtesel'); if (ms && ms.value) { ms.value = ''; _cwMtePrev = ''; _eventoElegido(); _eventoEstado(); refreshSmallPreview(); } }
+    _cwBotonModo('recargar');
+    if (parecidos.length) _cwEstado('Comprobando que el evento sea de ' + (c.comuna || 'tu cierre') + '…', '#1565c0');
+    const hallado = await _cwMteBuscar(c, parecidos);
+    if (turno !== _cwVigilando || _cwElegido !== c) return;   // eligió otra cosa mientras tanto
+    if (hallado.ev) { _cwEnlazar(hallado.ev, c); _cwVigilarHabilitado(hallado.ev, c); return; }
     _cwPonerPeriodo(c);  // el Período se llena con las fechas y horas del cierre
     _cwPonerDescripcion(c);   // y la descripción (ícono + nombre) queda escrita en su cuadro
     _cwBotonModo('crear');
     { let previo = _cwCreadoLocal(c.id) || (c.eventoCreado ? { id: c.eventoCreado.id === 'sin-id' ? '' : c.eventoCreado.id, ts: Date.now() - (c.eventoCreado.minutos || 0) * 60000 } : null);   // [v16.8]
       if (previo && previo.id && _cwEsBorrado(previo.id)) previo = null;   // [v16.9] ya se dijo que lo borró
       if (previo) { _cwEstado('⚠ Ya creaste un evento para este cierre hace ' + _cwHaceTxt(previo.ts) + ' y no aparece en tu lista. NO lo crees otra vez: revisa el filtro del panel Eventos. Si lo borraste, pulsa «Ya lo borré».', '#c62828'); _cwBorradoMostrar(c, previo); }
-      else _cwEstado('Este cierre todavía no tiene evento en Waze: pulsa «➕ Crear evento».', '#e65100'); }
+      else { const aj = _cwAjenosTxt(hallado.otros); _cwEstado((aj ? aj + ' ' : '') + 'Este cierre todavía no tiene evento en Waze: pulsa «➕ Crear evento».', '#e65100');
+        const sinC = hallado.otros.find(x => x.tipo === 'sin'); if (sinC) _cwPreguntarEvento(sinC, c, turno).catch(e => log('cw preguntar evento: ' + e.message)); } }
 };
 // Período con las fechas y horas del cierre (en continuo, igual que cuando se elige un evento de Waze); queda editable
 // [v22.0] período en los modos nuevos: se marca la pestaña directamente, porque sin zona seleccionada están apagadas y un clic no hace nada
@@ -13786,6 +13943,7 @@ const _cwHorario = h => {
 // el período que corresponde al evento elegido en los modos nuevos
 const _cwPeriodoModo = () => {
     if (_cwModo === 'propio' && _cwElegido && _cwElegido.propio) _cwHorario(_cwElegido);
+    else if (_cwModo === 'mod' && _cwModSel && _cwModSel.cierre) _cwPonerPeriodo(_cwModSel.cierre);
     else if (_cwModo === 'mod' && _cwModSel && _cwModSel.horario) _cwHorario(_cwModSel.horario);
     else _cwPeriodoElegir('wct-tab-cont');
 };
@@ -13808,6 +13966,7 @@ const _cwEnlazar = (ev, c) => {
     try { if (c && c.propio && ev && ev.id && !_cwProvisorio(ev.id)) _cwPropioRecordarEv(String(ev.id), c); } catch (e) { /* nada */ }   // [v22.0] el evento queda ligado a los datos de «evento propio»
     _dg('enlaza', 'enlazando cierre ' + (c && c.id) + ' con el evento de Waze', { id: ev && ev.id, nombre: ev && ev.names && ev.names[0] && ev.names[0].value, ini: ev && ev.startDate, fin: ev && ev.endDate });
     const ms = $id('wct-mtesel'); if (!ms) return;
+    if (!(_wme.mte || []).some(m => String(m.id) === String(ev.id))) _wme.mte = [...(_wme.mte || []), ev];
     if (![...ms.options].some(o => String(o.value) === String(ev.id))) refreshMTE();
     ms.value = String(ev.id); _cwMtePrev = String(ev.id);
     if (_reasonAntesEvento === null) _reasonAntesEvento = '';   // [v14] el texto de la caja lo escribió la extensión (cierre anterior): no es «lo previo» que se restaura al soltar el evento
@@ -14006,7 +14165,7 @@ const _cwEnlPReintentar = async () => {
 const _cwEventoYaExiste = async (c, id) => {
     try {
         const lista = (await sdk.DataModel.MajorTrafficEvents.getAll()) || []; _wme.mte = lista;
-        const ev = (id && lista.find(m => String(m.id) === String(id))) || _cwMteDe(c);
+        const ev = (id && lista.find(m => String(m.id) === String(id))) || await _cwMteDe(c);
         return ev && !String(ev.id).startsWith('-') ? ev : null;
     } catch (e) { return null; }
 };
@@ -14186,7 +14345,7 @@ const _cwCartelEnvio = d => new Promise(listo => {
         if (d.alerta) {
             const a = d.alerta, i0 = String(a.fIni).split(' '), i1 = String(a.fFin).split(' ');
             const rango = i0[1] === i1[1] ? 'del <b>' + e(i0[0]) + ' al ' + e(a.fFin) + '</b>' : 'del <b>' + e(a.fIni) + ' al ' + e(a.fFin) + '</b>';
-            h += '<p class="preg2">Este cierre es <span class="mar">DIARIO</span>: la web dice <b>' + e(a.hIni) + ' → ' + e(a.hFin) + '</b> ' + rango + '. ¿Cambiar a «Cada día»?</p>';
+            h += '<p class="preg2">Este cierre parece <span class="mar">DIARIO</span>: el Período dice <b>' + e(a.hIni) + ' → ' + e(a.hFin) + '</b> ' + rango + '. ¿Cambiar a «Cada día»?</p>';
         } else {
             h += '<div class="bloque"><b>' + e(d.bloque.txt) + '</b><span class="chip' + (d.bloque.chipDia ? ' dia' : '') + '">' + e(d.bloque.chip) + '</span>' + (d.coincide ? '<span class="ok">✔ igual a la web</span>' : '') + '</div>';
             if (d.difiere) h += '<div class="dif">⚠ ' + e(d.difiere) + '</div>';
@@ -14617,7 +14776,7 @@ const _cwBuscarEvento = async (c, id, vigente, intentos) => {
     for (let i = 0; i < (intentos || 12) && vigente(); i++) {
         try {
             const lista = (await sdk.DataModel.MajorTrafficEvents.getAll()) || []; _wme.mte = lista;
-            const ev = (id && lista.find(m => String(m.id) === String(id))) || _cwMteDe(c);
+            const ev = (id && lista.find(m => String(m.id) === String(id))) || await _cwMteDe(c);
             _dg('busca', 'intento ' + (i + 1) + ': getAll=' + lista.length + ' eventos; buscado id=' + (id || '(ninguno)') + ' → ' + (ev ? 'ENCONTRADO ' + ev.id : 'no está'));
             if (ev && !String(ev.id).startsWith('-')) return ev;
         } catch (e) { _cwReg('getAll falló: ' + e.message); }
@@ -14681,7 +14840,7 @@ const _cwReeleccion = async sel => {
     const espera = (c.enlazado || c.eventoCreado || _cwCreadoLocal(c.id)) ? 25 : 2;   // solo se espera al evento si el cierre ya tiene uno
     for (let i = 0; i < espera; i++) {   // hasta ~25 s a que aparezca su evento en la lista de Waze
         try { const l = (await sdk.DataModel.MajorTrafficEvents.getAll()) || []; if (l.length) _wme.mte = l; } catch (e) { /* aún no */ }
-        if (_cwMteDe(c)) break;
+        if (await _cwMteDe(c)) break;
         await _cwEspera(1000);
     }
     sel.value = String(k);
@@ -14824,7 +14983,11 @@ const _cwEnlazarAhora = async () => {
     if (!_cwFormEvento()) await _cwFiltroAjustar();   // [v16.8]
     await _cwRecargarEventos();
     const ev = await _cwBuscarEvento(c, '', () => true);
-    if (!ev) { _cwEstado('Todavía no encuentro el evento en Waze. Guárdalo y vuelve a pulsar «🔗 Enlazar».', '#e65100'); return; }
+    if (!ev) {
+        const r = await _cwMteBuscar(c), sinC = r.otros.find(x => x.tipo === 'sin'), aj = _cwAjenosTxt(r.otros);
+        if (sinC && await _cwPreguntarEvento(sinC, c, _cwVigilando)) return;
+        _cwEstado((aj ? aj + ' ' : '') + 'Todavía no encuentro el evento en Waze. Guárdalo y vuelve a pulsar «🔗 Enlazar».', '#e65100'); return;
+    }
     if (!_cwEnlazarVerificado(ev, c)) _cwEstado('El evento está en Waze, pero no quedó elegido en la extensión.', '#e65100');
 };
 
@@ -21812,7 +21975,8 @@ const connectOverlay=ov=>{
     let _validando=false;
     const _validarCola=async()=>{ if(_validando) return; _validando=true; _colaPrepIni(); try{ await _validarColaInt(); } finally{ _colaPrepFin(); _validando=false; try{ _cwScrollVolver(); }catch(e){} } };   // [v21.3] Aplicar apagado mientras valida
     _wctValidar=_validarCola;
-    $id('wct-btn-validate')?.addEventListener('click',_validarCola);
+    // [v22.3] Método 1: tampoco se valida un cierre al que le falta un dato en algún tramo
+    $id('wct-btn-validate')?.addEventListener('click',()=>{ const v=_cwElegido?.plan?.ventanas?.find(x=>x.falta); if(v){ _planAvisoFalta(v); return; } _validarCola(); });
     // ── Sauvegarde / partage des préréglages ──────────────────────────────
     const _prefsRefus = r => r === 'json-invalide' ? t('prefsRefusJson')
         : r === 'format-inconnu' ? t('prefsRefusFormat')
@@ -23425,7 +23589,10 @@ const _planHorarioDesde = lista => {
     _planHorarioTxt = txt;
     if (_plan && _plan.p && _plan.p.multi === false) _planRedibujar();
 };
-const _planVentTxt = v => v.general ? (_planHorarioTxt || 'horario general del cierre') : _srcVentTxt(v.iniF + ' ' + v.iniH, v.finF + ' ' + v.finH);
+const _planFaltaTxt = v => (v.iniF ? _cwFechaCorta(v.iniF) + ' ' : '') + (v.iniH || '¿?') + ' → ' + (v.finF ? _cwFechaCorta(v.finF) + ' ' : '') + (v.finH || '¿?') + ' · FALTA ' + String(v.falta).toUpperCase();
+// [v22.3] un dato que falta en un tramo no se rellena: la ventana no se puede enviar hasta corregirlo en la web
+const _planAvisoFalta = v => showToast('⛔ A un tramo de ' + v.id + ' le falta ' + v.falta + '. Edita el cierre en la web, guárdalo y vuelve a elegirlo aquí.', 9000, '#c62828');
+const _planVentTxt = v => v.falta ? _planFaltaTxt(v) : v.general ? (_planHorarioTxt || 'horario general del cierre') : v.diario ? 'cada día ' + v.iniH + ' → ' + v.finH + ', ' + _cwFechaCorta(v.iniF) + ' al ' + _cwFechaCorta(v.finF) : _srcVentTxt(v.iniF + ' ' + v.iniH, v.finF + ' ' + v.finH);
 const _planCalzadaTxt = t => _planUnSentido(t) ? 'solo calzada ' + String(t.calzada).trim().toLowerCase() : '';
 const _planTramoTxt = t => `${t.calle}${t.altura ? ' ' + t.altura : ''}`;
 const _planEnCola = vid => !!_plan && queue.some(e => e.planVent === vid && Number(e.config && e.config.cwCierre) === Number(_plan.c.id));
@@ -23438,6 +23605,8 @@ const _planListo = t => !!_plan && (t.hecho || !!_plan.hechos[t.id] || _planCubi
 // El avance se guarda POR CIERRE (antes había una sola ranura: trabajar en otro cierre borraba el anterior) y cada tramo lleva su FIRMA (calle|altura|desde|hasta|calzada):
 // al editarse un cierre en la web, sus tramos se reescriben con ids NUEVOS y el avance guardado por id dejaba de coincidir y se descartaba entero.
 const _planSig = t => { const o = t.orig || t; return [o.calle, t.altura, o.desde, o.hasta, t.calzada].map(x => String(x || '').trim().toLowerCase()).join('|'); };   // [v17.5] con nombres corregidos, la firma es la original
+// [v22.1] dos tramos idénticos (la misma calle en dos ventanas) tenían la misma firma y lo tomado en uno aparecía en el otro: se numeran
+const _planFirmas = tramos => { const veces = {}, m = new Map(); tramos.forEach(t => { const b = _planSig(t); veces[b] = (veces[b] || 0) + 1; m.set(String(t.id), b + '#' + veces[b]); }); return m; };
 const _planLeerGuardado = () => {
     try {
         const g = GM_getValue('cw_plan_estado', null); if (!g) return {};
@@ -23450,7 +23619,8 @@ const _planGuardar = () => {
     try {
         if (!_plan) return;
         const mapa = _planLeerGuardado(), sigs = {};
-        _plan.p.tramos.forEach(t => { sigs[t.id] = _planSig(t); });
+        const firmas = _planFirmas(_plan.p.tramos);
+        _plan.p.tramos.forEach(t => { sigs[t.id] = firmas.get(String(t.id)); });
         mapa[_plan.c.id] = { hechos: _plan.hechos, confirm: _plan.confirm, cubre: _plan.cubre || {}, ignora: _plan.ignora || {}, metodo: _planMetodo, ts: Date.now(), sigs };
         const ahora = Date.now(), out = {};
         Object.keys(mapa).filter(k => ahora - (mapa[k].ts || 0) < 7 * 86400000).sort((x, y) => (mapa[y].ts || 0) - (mapa[x].ts || 0)).slice(0, 12).forEach(k => { out[k] = mapa[k]; });   // los 12 más recientes, de menos de 7 días
@@ -23484,6 +23654,7 @@ const _planMetodoAlternar = () => {
     else { _planLimpiarCapa(); showToast('Método 1: se carga como siempre, todo lo seleccionado con el horario general del cierre', 4500, '#607d8b'); }
     _planRedibujar(true);
     try { _cwPaso2Estado(); } catch (e) { /* nada */ }
+    if (_cwModo === 'mod') try { _cwModPintar(); } catch (e) { /* nada */ }
 };
 // Al terminar de dibujar (línea, ruta, zona) el panel se reabre arriba del todo y muestra el PASO 1. Se guarda dónde estaba el analista y, cuando la herramienta
 // termina (sin barra de ruta, sin panel de zona, panel desplegado), se vuelve ahí y al tramo activo.
@@ -23900,7 +24071,7 @@ const _planRender = (forzar) => {
     host.style.display = '';
     host.classList.toggle('wct-plan-bloq', !!_cwBloqueado);
     if (_cwBloqueado) {
-        const hb = `<div class="wct-plan-lock">🔒 <b>PLAN DE CARGA</b> · ${_plan.p.ventanas.length} ventanas · se activa al completar el PASO 1 (crear o elegir el evento en Waze)</div>`;
+        const hb = `<div class="wct-plan-lock">🔒 <b>PLAN DE CARGA</b> · ${_plan.p.ventanas.length === 1 ? '1 ventana' : _plan.p.ventanas.length + ' ventanas'} · se activa al completar el PASO 1 (crear o elegir el evento en Waze)</div>`;
         if (host._ultimo !== hb) { host._ultimo = hb; host.innerHTML = hb; }
         return;
     }
@@ -23915,7 +24086,7 @@ const _planRender = (forzar) => {
     if (!sig) sig = usables.find(t => !_planListo(t) && _planEnCola(t.ventana) && !_planEdicionBloqueada(t.ventana)) || null;   // un tramo que quedó vacío en una ventana ya enviada: se vuelve a pedir
     // (sin tramo pendiente en la ventana actual = falta enviarla a la cola; la siguiente se abre cuando eso ocurra)
     const ventAbierta = v => { if (v.id in _planAbiertas) return !!_planAbiertas[v.id]; return v.id === (sig ? sig.ventana : (ventActual && ventActual.id)); };
-    let h = `<span class="wct-evento-paso">${p.multi === false ? 'MÉTODO 2 · POR TRAMOS' : 'PLAN DE CARGA · ' + p.ventanas.length + ' VENTANAS'} · ${escHtml(c.exp ? 'E' + c.exp : '')}</span>`;
+    let h = `<span class="wct-evento-paso">${p.multi === false ? 'MÉTODO 2 · POR TRAMOS' : 'PLAN DE CARGA · ' + p.ventanas.length + (p.ventanas.length === 1 ? ' VENTANA' : ' VENTANAS')} · ${escHtml(c.exp ? 'E' + c.exp : '')}</span>`;
     if (_planPlayCorre && _planPlayInfo) h += `<div class="wct-avance"><div class="wct-avance-f"><span class="wct-rueda"></span><span class="wct-avance-t">${escHtml(_planPlayInfo.tit)}</span><span class="wct-avance-s" data-plan-seg>${Math.round((Date.now() - _planPlayT0) / 1000)} s</span><button type="button" class="wct-btn wct-btn-sm" style="background:#c62828;color:#fff" data-plan-playstop="1" title="Corta el Play después del paso en curso">⏸ Detener</button></div>${_planPlayInfo.sub ? `<div class="wct-avance-sub">${escHtml(_planPlayInfo.sub)}</div>` : ''}<div class="wct-avance-barra"><i style="width:${Math.max(3, Math.min(100, Math.round(_planPlayInfo.pct || 0)))}%"></i></div></div>`;   // [v17.5]
     h += _planNomHtml();   // [v21.0] nombres por revisar
     if (!_cwBloqueado) h += `<div class="wct-plan-msg">${_planMsg || (sig
@@ -24017,6 +24188,7 @@ const _planRedibujar = (forzar) => { try { _planRender(forzar); } catch (e) { lo
 
 // ── acciones ──
 const _planCargarCierre = c => {
+    _planAplicarDiarios(c);
     if (c && c.plan && _plan && _plan.c.id === c.id && Array.isArray(c.plan.ventanas) && c.plan.ventanas.length >= 1) { _plan.c = c; _plan.p = c.plan; _planAplicarNombres(); _planRedibujar(); return; }   // el mismo cierre: nada que reiniciar
     _planPlayParar = true; _planPlayFallos = []; _planPlayRes = ''; _planPlayMsg = '';   // [v17.5]
     _planLimpiarCapa(); _planWarn = null; _planMsg = ''; _planFlash = null; _planAbiertas = {}; _planActivoId = null; _planEditando = null; _planOcultos = new Set(); _planHorarioTxt = ''; _planNomIgn = new Set(); _planNomAbierto = false; _planNomC = null;
@@ -24024,8 +24196,9 @@ const _planCargarCierre = c => {
     _plan = { c, p: c.plan, hechos: {}, confirm: {}, cubre: {}, ignora: {} };
     const g = _planRestaurar(c.id);
     if (g) {   // se vuelve a emparejar por FIRMA del tramo (los ids cambian al editar el cierre en la web); sin firma guardada, por id
-        const porId = new Map(c.plan.tramos.map(t => [String(t.id), t])), porSig = new Map(c.plan.tramos.map(t => [_planSig(t), t]));
-        const destino = k => { const sig = g.sigs && g.sigs[k]; return sig ? porSig.get(sig) : porId.get(String(k)); };
+        const porId = new Map(c.plan.tramos.map(t => [String(t.id), t])), firmas = _planFirmas(c.plan.tramos), porSig = new Map(c.plan.tramos.map(t => [firmas.get(String(t.id)), t]));
+        const porBase = new Map(); c.plan.tramos.forEach(t => { const b = _planSig(t); porBase.set(b, porBase.has(b) ? null : t); });   // avance guardado con la firma anterior (sin número): null = repetida
+        const destino = k => { const sig = g.sigs && g.sigs[k]; if (!sig) return porId.get(String(k)); return porSig.get(sig) || (porBase.get(sig) === null ? porId.get(String(k)) : porBase.get(sig)); };
         Object.keys(g.hechos || {}).forEach(k => { const t = destino(k); if (t) _plan.hechos[t.id] = g.hechos[k]; });
         Object.keys(g.confirm || {}).forEach(k => { const t = destino(k); if (t) _plan.confirm[t.id] = g.confirm[k]; });
         Object.keys(g.cubre || {}).forEach(k => { const t = destino(k), u = destino(g.cubre[k]); if (t && u) _plan.cubre[t.id] = u.id; });   // [v17.5]
@@ -24037,7 +24210,8 @@ const _planCargarCierre = c => {
     _planRedibujar(); _planPintar();
     try { _cwPaso2Estado(); } catch (e) { /* nada */ }
     try { refreshSmallPreview(); } catch (e) { /* nada */ }   // trae el horario real del Período para mostrarlo en el plan
-    if (_planMetodo && c.plan.multi) showToast(`🧩 Este cierre tiene ${c.plan.ventanas.length} horarios distintos: sigue el PLAN DE CARGA, un tramo a la vez`, 5000, '#1565c0');
+    const incompleta = c.plan.ventanas.find(v => v.falta);
+    if (incompleta) _planAvisoFalta(incompleta); else if (_planMetodo && c.plan.multi) showToast(c.plan.ventanas.length > 1 ? `🧩 Este cierre tiene ${c.plan.ventanas.length} horarios distintos: sigue el PLAN DE CARGA, un tramo a la vez` : '🧩 Este cierre va en «Cada día» dentro de sus fechas: sigue el PLAN DE CARGA', 5000, '#1565c0');
 };
 const _planDescartar = () => { _planPlayParar = true; _planPlayFallos = []; _planPlayRes = ''; _planPlayMsg = ''; _plan = null; _planWarn = null; _planFlash = null; _planAbiertas = {}; _planActivoId = null; _planEditando = null; _planOcultos = new Set(); _planMetodo = false; _planNomIgn = new Set(); _planNomC = null; _planLimpiarCapa(); _planRedibujar(); try { _cwPaso2Estado(); } catch (e) { /* nada */ } };
 // Escribe «calle, comuna» en el buscador del editor (el mismo mecanismo del botón «Cargar en Waze» de la web)
@@ -24559,11 +24733,15 @@ const _planCancelarEdicion = async () => {
 };
 const _planDeshacer = tid => { if (!_plan) return; delete _plan.hechos[tid]; _planWarn = null; _planActivoId = tid; _planScroll = true; _planGuardar(); _planPintar(); _planRedibujar(); };
 // Fechas de la ventana en el Período (el de Paso 1 trae las generales del cierre)
+// [v22.2] ventanas que el analista pasó a «Cada día» desde el aviso: se recuerdan aunque el cierre se vuelva a leer de la web
+const _planDiarios = new Set();
+const _planClaveDiario = (c, v) => [c.id, v.iniF, v.iniH, v.finF, v.finH].join('|');
+const _planAplicarDiarios = c => { if (c && c.plan && Array.isArray(c.plan.ventanas)) c.plan.ventanas.forEach(v => { if (!v.general && _planDiarios.has(_planClaveDiario(c, v))) v.diario = true; }); };
 const _planPonerPeriodo = v => {
     if (v.general) return;   // cierre normal: el Período se deja EXACTAMENTE como está (puede ser «cada día», «repetir»…)
-    document.querySelector('#wct-body .wct-tab[data-target="wct-tab-cont"]')?.click();
-    const set = (id, val) => { const e = $id(id); if (e && val) { e.value = val; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); } };
-    set('wct-rangestart', v.iniF); set('wct-starttime', v.iniH); set('wct-rangeend', v.finF); set('wct-endtime', v.finH);
+    // [v22.1] la pestaña se marca directamente (sin segmentos seleccionados está gris y un clic no hace nada) y las ventanas diarias van en «Cada día»
+    _cwHorario({ per: v.diario ? 'dia' : 'cont', iniF: v.iniF, iniH: v.iniH, finF: v.finF, finH: v.finH, dias: [0, 1, 2, 3, 4, 5, 6] });
+    ['wct-rangestart', 'wct-starttime', 'wct-rangeend', 'wct-endtime'].forEach(id => { const e = $id(id); if (e) { e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); } });
     refreshSmallPreview();
 };
 // Tamaño de una vista al zoom de carga (se mide UNA vez: depende de la ventana del navegador). Es lo que decide el tamaño de cada lote.
@@ -24584,6 +24762,7 @@ const _planEnviar = async vid => {
     if (!_plan || _planOcupado || !_wctValidar) return;
     if (_cwBloqueado) { showToast('🔒 Primero completa el PASO 1: crea o elige el evento de este cierre en Waze', 4500, '#e53935'); return; }
     const v = _plan.p.ventanas.find(x => x.id === vid); if (!v) return;
+    if (v.falta) { _planAvisoFalta(v); return; }
     _planOcupado = true; _planRedibujar();
     const zona = _polyZone;
     const vistaAntes = await _planVistaActual();   // [v20.0] dónde estaba el analista: enviar mueve el mapa (mide la vista, recorre los tramos) y al terminar se vuelve aquí
@@ -24634,6 +24813,7 @@ const _planEnviar = async vid => {
 const _planConfirmarEnvio = async vid => {
     if (!_plan) return;
     const v = _plan.p.ventanas.find(x => x.id === vid); if (!v) return;
+    if (v.falta) { _planAvisoFalta(v); return; }
     const c = _plan.c, ts = _plan.p.tramos.filter(t => t.ventana === vid && !t.libre && _plan.hechos[t.id]);
     const nSeg = new Set(ts.flatMap(t => _plan.hechos[t.id].ids)).size;
     const ignV = _plan.p.tramos.filter(t => t.ventana === vid && !t.libre && _planIgnorado(t)).map(t => ({ n: _planNum(t), calle: _planTramoTxt(t) }));
@@ -24658,7 +24838,22 @@ const _planConfirmarEnvio = async vid => {
             if (web.iniF === p.iniF && web.iniH === p.iniH && web.finF === p.finF && web.finH === p.finH) d.coincide = 'Coincide con el horario de la ficha en la web';
             else d.difiere = 'No coincide con la ficha de la web: ' + _cwPeriodoTxt(web);
         }
-    } else d.bloque = { tit: 'Se cargará · ' + vid, txt: _planVentTxt(v), chip: 'Continuo', chipDia: false };
+    } else {
+        // [v22.2] una ventana de varios días en «Continuo» también se pregunta (antes el aviso solo salía en el envío sin ventanas)
+        const aviso = v.diario ? null : _cwAvisoDiario({ iniF: v.iniF, iniH: v.iniH, finF: v.finF, finH: v.finH });
+        if (aviso) {
+            d.alerta = { hIni: v.iniH, hFin: v.finH, fIni: _cwFechaCorta(v.iniF), fFin: _cwFechaCorta(v.finF) };
+            d.botones = [{ k: 'dia', txt: 'Sí, es diario', sub: 'Cambiar ' + vid + ' a «Cada día»', cls: 'si', grande: true }, { k: 'si', txt: 'No, es continuo', sub: 'Enviar tal cual', cls: 'no', grande: true }, cancelar];
+            const k = await _cwCartelEnvio(d);
+            if (k === 'si') _planEnviar(vid);
+            else if (k === 'dia') {
+                _planDiarios.add(_planClaveDiario(c, v)); v.diario = true; _planRedibujar();
+                return _planConfirmarEnvio(vid);   // se muestra de nuevo, ya en «Cada día», para revisar las horas antes de enviar
+            }
+            return;
+        }
+        d.bloque = { tit: 'Se cargará · ' + vid, txt: _planVentTxt(v), chip: v.diario ? 'Cada día' : 'Continuo', chipDia: !!v.diario };
+    }
     d.botones = [cancelar, { esp: true }, { k: 'si', txt: 'Enviar a la cola', cls: 'pri' }];
     const k = await _cwCartelEnvio(d);
     if (k === 'si') _planEnviar(vid);
