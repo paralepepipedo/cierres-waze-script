@@ -8,7 +8,7 @@
 // @name:he      Cierres Waze
 // @name:it      Cierres Waze
 // @namespace    http://tampermonkey.net/
-// @version      22.3
+// @version      22.4
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB4PSIwIiB5PSI0IiB3aWR0aD0iMjMiIGhlaWdodD0iNTYiIGZpbGw9IiMwMDYzQUYiLz48cmVjdCB4PSIyMyIgeT0iNCIgd2lkdGg9IjQxIiBoZWlnaHQ9IjU2IiBmaWxsPSIjRTcyRTM5Ii8+PHRleHQgeD0iMzIiIHk9IjQzIiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjUiIGZvbnQtd2VpZ2h0PSI3MDAiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiNmZmYiIHN0cm9rZT0iIzNhMGExMCIgc3Ryb2tlLXdpZHRoPSIxLjgiIHBhaW50LW9yZGVyPSJzdHJva2UiPkdHQjwvdGV4dD48L3N2Zz4=
@@ -23349,6 +23349,11 @@ const _dgSondaIniciar = () => {};
 // [v16.5] ESTADO DE LOS EVENTOS → WEB. Se lee de la memoria del editor (sdk.DataModel.MajorTrafficEvents.getAll): no hace ninguna petición a Waze ni toca la pestaña Eventos.
 // Waze entrega isReady (= «Enviar» ya pulsado) e isPublished (= ya publicado). Solo se avisa a la web cuando la lista cambió, o cada 10 min como latido.
 let _cwEvFirma = '', _cwEvUltimo = 0, _cwEvTimer = null, _cwEvOcupado = false;
+// [v22.4] Sin actividad en el editor durante 5 minutos (ni mouse ni teclado) se deja de enviar el aviso periódico de «sigo aquí» (el de cada 10 minutos): así no se despierta la base sin necesidad.
+// Los cambios reales (evento nuevo, modificado, enviado o desaparecido) se siguen informando al instante; al volver a tocar el editor, el aviso periódico se retoma solo.
+const _CW_INACTIVO_MS = 5 * 60 * 1000;
+let _cwActividad = Date.now();
+['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart'].forEach(t => { try { document.addEventListener(t, () => { _cwActividad = Date.now(); }, { passive: true, capture: true }); } catch (e) { /* nada */ } });
 // [v16.6] Diagnóstico que viaja con cada aviso de eventos. La web lo guarda solo si algo no cuadra, y entonces lo adjunta al correo del administrador.
 const _cwDiag = n => {
     try {
@@ -23471,7 +23476,7 @@ const _cwEventosAvisar = async () => {
         const ciu = new Map(); for (const cid of new Set(lista.map(x => x.cityId).filter(x => x != null))) ciu.set(cid, await _cwCiudadDe(cid));   // [v17.1] comuna de cada evento
         const evs = lista.map(ev => { const i = _evFecha(ev.startDate), f = _evFecha(ev.endDate), md = ev.modificationData || {}, ci = ciu.get(ev.cityId) || null; return { id: ev.id, nombre: (ev.names && ev.names[0] && ev.names[0].value) || '', ini: i ? i.d : '', iniH: i && i.h ? i.h : '', fin: f ? f.d : '', finH: f && f.h ? f.h : '', listo: !!(ev.isReady || ev.isPublished), creadoPor: md.createdBy || '', creadoEn: md.createdOn != null ? md.createdOn : null, modificadoPor: md.updatedBy || '', modificadoEn: md.updatedOn != null ? md.updatedOn : null, comuna: ci ? ci.n : '', lon: ci ? ci.lon : null, lat: ci ? ci.lat : null }; }).filter(e => e.id && e.nombre && e.ini);
         const firma = evs.map(e => [e.id, e.nombre, e.ini, e.iniH, e.fin, e.finH, e.listo ? 1 : 0, e.modificadoEn].join('|')).sort().join(';'), ahora = Date.now();
-        if (!ausentes.length && firma === _cwEvFirma && ahora - _cwEvUltimo < 600000) return;
+        if (!ausentes.length && firma === _cwEvFirma && (ahora - _cwEvUltimo < 600000 || ahora - _cwActividad > _CW_INACTIVO_MS)) return;   // [v22.4] sin cambios: solo el aviso periódico, y solo si hubo actividad en los últimos 5 min
         const r = await _cwPedir('/api/extension/eventos', { eventos: evs, usuario: await _cwUsuario(), version: VERSION, diag: _cwDiag(evs.length), ausentes });
         if (!(r && r.ok)) ausentes.forEach(a => { const v = _cwVistos.get(a.id); if (v) { v.avisado = false; } });   // no llegó: se reintenta en la próxima lectura
         else ausentes.forEach(a => { const v = _cwVistos.get(a.id); if (v) { v.avisado = true; _cwReg('informado a la web: el evento ' + a.id + ' dejó de aparecer'); } });
