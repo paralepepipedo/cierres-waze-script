@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gestión de cierres · SGD
 // @namespace    http://tampermonkey.net/
-// @version      1.21.0
+// @version      1.22.0
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/gestion-de-cierres-sgd.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/gestion-de-cierres-sgd.user.js
 // @description  Lo que ocurre dentro del SGD para Gestión de cierres: descargar lo que llega, revisarlo y recién ahí enviarlo a Gestión, dejar el documento listo para despachar, reconocer lo que vuelve firmado o rechazado y traer el documento original cuando no está a mano. Para quien administra, incluye un diagnóstico que anota, solo en este computador, lo que ve y lo que hace.
@@ -34,7 +34,7 @@
 (function () {
 'use strict';
 
-const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.20.0';
+const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.22.0';
 const ES_SGD = /\/exedoc\//.test(location.pathname);
 const URL_SGD = 'https://sgd.mtt.cl/exedoc/pages/bandejaEntrada.seam';
 
@@ -61,6 +61,7 @@ const K_ESTADO = 'gc_estado',     // lo pendiente, por web (la de pruebas y la r
       K_FOCO = 'gc_foco',         // la web pidió poner el SGD al frente
       K_FALLOS = 'gc_fallos',     // envíos que fallaron: se marcan en «Por despachar»
       K_USUARIO = 'gc_usuario',   // último usuario del SGD visto: lo pendiente de una bandeja es solo de su dueño
+      K_SIN_BANDEJA = 'gc_sin_bandeja',   // lo que faltaba guardar y no estaba en la bandeja
       K_PING = 'gc_ping', K_PONG = 'gc_pong';
 
 const nuevaClave = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -128,7 +129,7 @@ function iniciarWeb() {
         let m; try { m = JSON.parse(ev.detail); } catch (e) { return; }
         if (!m || !m.t) return;
         if (m.t === 'estado') {
-            guardarEstado(origen, { usuario: m.usuario, receptor: !!m.receptor, porDespachar: m.porDespachar, porFirma: m.porFirma, porUnir: m.porUnir, sgd: m.sgd, firmante: m.firmante, carpeta: typeof m.carpeta === 'string' ? m.carpeta : undefined, admin: !!m.admin, ts: Date.now() });
+            guardarEstado(origen, { usuario: m.usuario, receptor: !!m.receptor, porDespachar: m.porDespachar, porFirma: m.porFirma, porUnir: m.porUnir, porGuardar: m.porGuardar, sgd: m.sgd, firmante: m.firmante, carpeta: typeof m.carpeta === 'string' ? m.carpeta : undefined, admin: !!m.admin, ts: Date.now() });
             // lo que dejó de estar «Por despachar» (se volvió al documento, por ejemplo) pierde su advertencia de error
             if (Array.isArray(m.porDespachar)) {
                 const todos = gget(K_FALLOS, {}) || {}, quedan = new Set(m.porDespachar.map(x => origen + '|' + x.id));
@@ -548,7 +549,10 @@ function iniciarSGD() {
     async function traerSolicitud(p) {
         const docs = await esperar(documentos, 20000); if (!docs) lento('No encontré «Documentos en Trámite».');
         if (docs.sinEmisor) alto('No pude leer la columna «Emisor» de «Documentos en Trámite».');
-        const fuera = deFuera(docs);
+        let fuera = deFuera(docs);
+        // una solicitud nacida en el ministerio ya ingresada: su documento es el «Original» del expediente
+        if (!fuera.length && p.paraGuardar) fuera = docs.filter(d => d.ver && txt(d.tr.children[0]).toUpperCase() === 'ORIGINAL').slice(0, 1);
+        if (!fuera.length && p.paraGuardar) fuera = docs.filter(d => d.ver && !esRespuestaNuestra(d)).reverse().slice(0, 1);
         if (!fuera.length) caso('sin', 'En «Documentos en Trámite» no hay ningún documento con archivo que venga de fuera del ministerio.');
         const todos = []; let fallo = null;
         for (let n = 0; n < fuera.length; n++) {
@@ -670,15 +674,16 @@ function iniciarSGD() {
             await guardarArchivo(id + '|' + i, partes[i].bytes.slice());
             archivos.push({ nombre: partes[i].nombre, tipo: partes[i].tipo, peso: partes[i].bytes.length, va: !!r.marcados[i], k: i, leer: false });
         }
-        const l = leerCola(), viejos = l.filter(x => mismoExp(x.exp, c.exp) && (x.estado === 'revisar' || x.estado === 'no'));   // si se trae de nuevo, se reemplaza
-        const claves = [...new Set([c.k0, c.k].concat(c.otras || [], ...viejos.map(x => x.claves)).filter(Boolean))];
+        const l = leerCola(), viejos = l.filter(x => mismoExp(x.exp, c.exp) && !!x.guardar === !!c.guardar && (x.estado === 'revisar' || x.estado === 'no'));   // si se trae de nuevo, se reemplaza
+        // lo que se baja para su carpeta no marca como visto ningún envío de la bandeja
+        const claves = c.guardar ? [c.k0] : [...new Set([c.k0, c.k].concat(c.otras || [], ...viejos.map(x => x.claves)).filter(Boolean))];
         // si la nueva descarga falla y la anterior había traído el documento, se conserva la anterior
         const bueno = problema && viejos.find(x => !x.problema);
         if (bueno) { bueno.claves = claves; bueno.estado = 'revisar'; guardarCola(l); if (archivos.length) borrarArchivos({ id, archivos }).catch(() => {}); return bueno.id; }
         viejos.forEach(x => { borrarArchivos(x).catch(() => {}); });
         const nuevo = { id, claves, origen: p.origen, u: yoSgd(), exp: c.exp, num: c.num, remitente: c.remitente, ingreso: c.ingreso, fecha: c.fecha, manual: !!c.manual,
             estado: 'revisar', problema, texto, archivos, ts: Date.now() };
-        asegurarLectura(nuevo);      // de partida la lee la IA el primer archivo marcado
+        if (c.guardar) nuevo.guardar = c.guardar; else asegurarLectura(nuevo);      // de partida la lee la IA el primer archivo marcado
         if (!guardarCola(l.filter(x => !viejos.includes(x)).concat(nuevo))) throw new Error('cola');
         return id;
     }
@@ -797,6 +802,8 @@ function iniciarSGD() {
                 if (problema === 'sin') anotarCaso('falta', c.exp, c.ingreso, datosDelExpediente(), 'Avisó que no trae la solicitud: ' + err.message);
                 evento('sin_documento', { expediente: c.exp, motivo: problema, texto });
             }
+            // lo que solo le falta la carpeta y ya no está en la bandeja no pasa a revisión: queda marcado en la lista
+            if (p.paraGuardar && problema === 'no_esta') { anotarSinBandeja(p.origen, c.guardar.id, true); p.i++; p.fase = 'bajar'; p.intentos = 0; p.recargas = 0; guardarPlan(p); continue; }
             if (p.abrirAl && problema === 'no_esta') return volver(p, 'aviso', c.exp + ' no está en tu bandeja «Entrada».');
             let id = '';
             try { id = await encolar(p, c, r, problema, texto); } catch (err) { alto('No se pudo guardar el documento en este computador.'); }
@@ -804,6 +811,7 @@ function iniciarSGD() {
             p.ultimo = id; p.i++; p.fase = 'bajar'; p.intentos = 0; p.recargas = 0; guardarPlan(p);
         }
         evento('termino', { tarea: p.tipo, resultado: 'listo', descargados: p.cand.length });
+        if (p.paraGuardar) return p.ultimo ? volver(p, '', '', p.ultimo) : volver(p, 'aviso', 'Ninguno está en tu bandeja de entrada: adjúntalos en la web.');
         return volver(p, '', '', p.abrirAl ? p.ultimo : '');
     }
 
@@ -1287,6 +1295,7 @@ function iniciarSGD() {
             if (p.fase === 'volver') await correrVuelta(p);
             else if (p.tipo === 'llegadas') await correrLlegadas(p);
             else if (p.tipo === 'firmado') await correrFirmado(p);
+            else if (p.tipo === 'guardar') await correrGuardarFirmado(p);
             else if (p.tipo === 'original') await correrOriginal(p);
             else if (p.tipo === 'despachar') { if (p.fase === 'comprobando') await comprobar(); else await correrDespacho(p); }
         } catch (err) {
@@ -1306,7 +1315,7 @@ function iniciarSGD() {
         if (p && p.fase !== 'fin' && p.estado !== 'error') { aviso(p.pest === PEST ? 'Termina o cancela lo que está en curso.' : 'Hay algo en curso en otra pestaña del SGD.'); return false; }
         const n = Object.assign({ id: nuevaClave(), pest: PEST, estado: 'corriendo', msg: 'Comenzando' }, plan);
         abierto = true; eligiendo = null; verQuitados = false; if (diag) verDiag(null);
-        verPestana({ llegadas: 'llegadas', despachar: 'despacho', firmado: 'firma' }[n.tipo] || pestana);
+        verPestana({ llegadas: 'llegadas', despachar: 'despacho', firmado: 'firma', guardar: 'firma' }[n.tipo] || pestana);
         guardarPlan(n); correr();
         return true;
     }
@@ -1488,7 +1497,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
 .hj.on { box-shadow: 0 0 0 3px #1565c0; }
 .hj .mini { display: block; width: 100%; padding: 0; border: 0; background: #fff; cursor: zoom-in; }
 .hj .mini img { display: block; width: 100%; height: 86px; object-fit: contain; object-position: top; }
-.hj:not(.si) .mini { opacity: .55; }
+.hj:not(.si):not(.solo) .mini { opacity: .55; }
 .hj small { display: block; font-size: 11px; color: #667; margin-top: 2px; }
 .hj .lee { margin-top: 2px; }
 .cnt { font-size: 11.5px; font-weight: 700; color: #c2185b; margin-left: 6px; }
@@ -1525,6 +1534,9 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
 .ex small { display: block; color: #66728a; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; border-radius: 9px; padding: 2px 8px; white-space: nowrap; background: #e4f5f1; color: #0d7a6b; }
 .tag.mal { background: #fdecec; color: #b3261e; }
+.tag.falta { background: #fff0d9; color: #8a4b00; position: relative; cursor: help; }
+.tag.falta.mal { background: #fdecec; color: #b3261e; }
+.tag.falta[data-tip]:hover::after { content: attr(data-tip); position: absolute; right: calc(100% + 6px); top: 50%; transform: translateY(-50%); width: 210px; white-space: normal; background: #1b2538; color: #fff; font-size: 11.5px; font-weight: 600; line-height: 1.35; padding: 6px 9px; border-radius: 7px; z-index: 5; }
 .btn.borde { background: #fff; border: 1px solid #d5dbe6; }
 .btn.ojo { background: #fff4e5; border: 1px solid #e8a04c; color: #8a4b00; }
 /* fijo y sin posición: queda bajo la fila sin correr nada ni recortarse con el desplazamiento del panel */
@@ -1564,13 +1576,13 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
     function llegadasHTML(p) {
         const total = (p.cand || []).length, cerrar = bt('cancelar', 'Cerrar', 'sm'), c = (p.cand || [])[p.i];
         if (p.fase === 'fin') return p.estado === 'aviso' ? tarjeta('aviso', 'alerta', p.msg, '', cerrar) : '';
-        const iba = c ? 'Iba en ' + c.exp + '. No se ha enviado nada.' : '';
+        const iba = c ? 'Iba en ' + c.exp + '. ' + (p.paraGuardar ? 'No se ha guardado nada.' : 'No se ha enviado nada.') : '';
         if (p.sesion) return tarjeta('error', 'alerta', 'El SGD pide iniciar sesión', 'Entra con tu usuario y sigue desde donde quedaste.', bt('reintentar', 'Reintentar', 'p sm') + bt('detener', 'Detener', 'sm'));
         if (p.estado === 'error') return tarjeta('error', 'alerta', p.lento ? 'El SGD no respondió' : 'No se pudo seguir', (p.lento ? '' : esc(p.msg) + ' ') + esc(iba), bt('reintentar', 'Reintentar', 'p sm') + bt('detener', 'Detener', 'sm'));
         if (p.fase === 'volver') return tarjeta('', 'lupa', 'Volviendo a la bandeja', esc(p.msg), '');
         if (p.fase === 'buscar' || !total) return tarjeta('', 'lupa', 'Revisando la bandeja', esc(p.msg), bt('cancelar', 'Cancelar', 'sm'));
-        return tarjeta('', 'bajar', 'Descargando para revisar: ' + Math.min(p.i + 1, total) + ' de ' + total,
-            esc(p.msg) + '<div class="barra"><span style="width:' + Math.round(100 * p.i / total) + '%"></span></div><p class="nota">No se envía nada a Gestión en este paso.</p>', bt('detener', 'Detener', 'sm'));
+        return tarjeta('', 'bajar', (p.paraGuardar ? 'Descargando para guardar: ' : 'Descargando para revisar: ') + Math.min(p.i + 1, total) + ' de ' + total,
+            esc(p.msg) + '<div class="barra"><span style="width:' + Math.round(100 * p.i / total) + '%"></span></div>' + (p.paraGuardar ? '' : '<p class="nota">No se envía nada a Gestión en este paso.</p>'), bt('detener', 'Detener', 'sm'));
     }
     /* «Buscar todos»: el avance y, al terminar, el resultado agrupado (cada ID muestra su expediente al pasar el cursor) */
     function firmadosHTML(p) {
@@ -1599,7 +1611,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         if (p.pest !== PEST) return p.fase === 'fin' ? '' : '<div class="plan"><b>En curso en otra pestaña</b>' + esc(p.msg) + '<div class="acc">' + bt('cancelar', 'Cancelar', 'sm') + '</div></div>';
         if (p.tipo === 'llegadas') return llegadasHTML(p);
         if (p.tipo === 'firmado' && p.modo === 'todos') return firmadosHTML(p);
-        const titulo = (p.tipo === 'firmado' ? 'Buscar el firmado · ID ' : p.tipo === 'original' ? 'Traer el original · ID ' : 'Despachar · ID ') + (p.sol || {}).num;
+        const titulo = (p.tipo === 'guardar' ? 'Guardar el firmado · ID ' : p.tipo === 'firmado' ? 'Buscar el firmado · ID ' : p.tipo === 'original' ? 'Traer el original · ID ' : 'Despachar · ID ') + (p.sol || {}).num;
         let acc = '';
         if (p.fase === 'repetido') acc = (p.creado ? bt('esa', 'Despachar el que ya está', 'p sm') : '') + bt('igual', 'Crear otro', 'sm') + bt('cancelar', 'No crear', 'sm');
         else if (p.fase === 'dudoso') acc = bt('sidesp', 'Sí, se despachó', 'p sm') + bt('nodesp', 'No se despachó', 'sm');
@@ -1635,8 +1647,9 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
     const hayBajada = p => !!(p && p.tipo === 'llegadas' && p.fase !== 'fin' && p.pest === PEST);
     function pestanas(e) {
         const l = [], cola = miCola();
-        if ((e && e.receptor) || cola.length) l.push(['llegadas', 'Llegadas', (e && e.receptor ? pendientes().length : 0) + porRevisarCola().length]);
-        if (e) l.push(['despacho', 'Despacho', (e.porDespachar || []).length + (e.porUnir || []).length], ['firma', 'Firma', (e.porFirma || []).length]);
+        const faltan = sinDescargar().length;
+        if ((e && e.receptor) || cola.length || faltan) l.push(['llegadas', 'Llegadas', (e && e.receptor ? pendientes().length : 0) + porRevisarCola().length + faltan]);
+        if (e) l.push(['despacho', 'Despacho', (e.porDespachar || []).length + (e.porUnir || []).length], ['firma', 'Firma', (e.porFirma || []).length + faltantes('firmado').length]);
         return l;
     }
     const activa = l => (l.some(x => x[0] === pestana) ? pestana : (l[0] || [''])[0]);
@@ -1657,11 +1670,132 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         return e && e.receptor && !hayBajada(p) ? '<div class="cima"><span>' + revisado() + '</span>' + bt('actualizar', ic('girar', 13) + ' Actualizar', 'sm') + '</div>' : '';
     }
     const filaCola = (x, boton) => '<div class="ex"><div class="q"><b>' + esc(x.exp.split('/')[0]) + '</b><small>' +
-        esc([nombreBonito(x.remitente) || 'Agregado a mano', x.archivos.length ? plural(x.archivos.length, 'archivo', 'archivos') : ''].filter(Boolean).join(' · ')) + '</small></div>' +
+        esc([x.guardar ? 'ID ' + x.guardar.num : nombreBonito(x.remitente) || 'Agregado a mano', x.archivos.length ? plural(x.archivos.length, 'archivo', 'archivos') : ''].filter(Boolean).join(' · ')) + '</small></div>' +
         (x.problema ? '<span class="tag mal">' + CORTO_MOTIVO[x.problema] + '</span>' : '') + boton + '</div>';
     const quitadosHTML = () => '<p class="nota arriba">Se guardan 7 días y después se borran solos.</p>' + quitados().map(x => filaCola(x, bt('devolver', 'Devolver', 'sm', x.id))).join('');
+    /* — lo que está en Gestión y no llegó a la carpeta del servidor (subido fuera de la oficina) — */
+    const extDe = n => (/\.([a-z0-9]{2,5})$/i.exec(n || '') || ['', ''])[1].toLowerCase();
+    const enSalida = (origen, id, tipo) => (gget(K_SALIDA, []) || []).some(x => x.origen === origen && x.msg.t === 'guardado' && x.msg.id === id && x.msg.tipo === tipo);
+    function faltantes(tipo) { const { origen, e } = origenActual(); return ((e || {}).porGuardar || []).filter(s => s.falta && s.falta[tipo] && !enSalida(origen, s.id, tipo)); }
+    function sinDescargar() { const c = {}; porRevisarCola().forEach(x => { if (x.guardar) c[x.guardar.id] = 1; }); return faltantes('recibido').filter(s => !c[s.id]); }
+    function anotarSinBandeja(origen, id, si) { const m = gget(K_SIN_BANDEJA, {}) || {}; if (si) m[origen + '|' + id] = Date.now(); else delete m[origen + '|' + id]; gset(K_SIN_BANDEJA, m); }
+    const sinBandeja = (origen, id) => !!(gget(K_SIN_BANDEJA, {}) || {})[origen + '|' + id];
+    function quitarFaltante(origen, id, tipo) {
+        const e = estadoDe(origen); if (!e) return;
+        guardarEstado(origen, { porGuardar: (e.porGuardar || []).map(x => { if (x.id !== id) return x; const f = Object.assign({}, x.falta); delete f[tipo]; return Object.assign({}, x, { falta: f }); }).filter(x => Object.keys(x.falta || {}).length) });
+        anotarSinBandeja(origen, id, false);
+    }
+    const pillFalta = (texto, mal, ayuda) => '<span class="tag falta' + (mal ? ' mal' : '') + '" data-tip="' + esc(ayuda) + '">' + texto + '</span>';
+    const PILL_CARPETA = pillFalta('falta carpeta', false, 'Falta descargar para crear la carpeta en el servidor');
+    /* qué le falta a la carpeta para poder escribir en ella (null = lista) */
+    function trabaCarpeta(origen) {
+        const web = (estadoDe(origen) || {}).carpeta;
+        if (carp.estado === 'ok' && mismaCarpeta(carp.nombre, web)) return null;
+        if (carp.estado === 'nosoporta') return { t: 'Este navegador no deja guardar en carpetas: adjúntalo en la web.' };
+        if (carp.estado === 'permiso') return { t: 'Falta el permiso de la carpeta.', a: 'permiso', b: 'Dar permiso a la carpeta' };
+        if (carp.estado === 'sin' || carp.estado === 'ok') return web ? { t: 'Elige la carpeta «' + web + '», la misma de la web.', a: 'elegir', b: 'Elegir la carpeta' } : { t: 'Enlaza antes la carpeta en la web (Mi cuenta).' };
+        return null;
+    }
+    function avisoCarpeta(origen) {
+        const t = trabaCarpeta(origen);
+        return t ? '<div class="plan espera">' + esc(t.t) + (t.a ? '<div class="acc">' + bt('carpeta-' + t.a, t.b, 'p sm') + '</div>' : '') + '</div>' : '';
+    }
+    function faltaLlegadas(l, principal) {
+        const { origen } = origenActual(), conExp = l.filter(s => numExp(s.expediente || s.exp));
+        return '<div class="grupo"><span>Falta crear la carpeta · ' + l.length + '</span></div>' + l.map(s => '<div class="ex"><div class="q"><b>' + esc((s.exp || 'Sin expediente').split('/')[0]) + '</b><small>' + esc('ID ' + s.num + ' · ' + s.nombre) + '</small></div>' +
+            (!numExp(s.expediente || s.exp) ? pillFalta('sin expediente', true, 'No se puede buscar en el SGD: adjúntalo en la web') : sinBandeja(origen, s.id) ? pillFalta('no está en la bandeja', true, 'No está en tu bandeja de entrada: adjúntalo en la web') : PILL_CARPETA) + '</div>').join('') +
+            (conExp.length ? bt('guardar-bajar', ic('bajar') + ' Descargar para guardar', (principal ? 'p' : 'borde') + ' w') : '');
+    }
+    function bajarParaGuardar(origen) {
+        const l = sinDescargar().filter(s => numExp(s.expediente || s.exp));
+        if (!l.length) return;
+        l.forEach(s => anotarSinBandeja(origen, s.id, false));
+        empezar({ tipo: 'llegadas', modo: 'cola', origen, fase: 'bajar', paraGuardar: true, i: 0, cand: l.map(s => ({
+            k: 'g|' + origen + '|' + s.id + '|' + nuevaClave(), exp: expDe(s), num: numExp(s.expediente || s.exp), manual: true, remitente: '', ingreso: '', fecha: '', otras: [],
+            guardar: { id: s.id, num: s.num, anio: s.falta.recibido.anio, archivos: s.falta.recibido.archivos } })) });
+    }
+    function sacarDeCola(x) { borrarArchivos(x).catch(() => {}); guardarCola(leerCola().filter(q => q.id !== x.id)); pintar(); }
+    /* escribe en <carpeta>\<año>\<sub>\ y comprueba el tamaño de lo escrito. Devuelve { ok } o { ok: false, motivo } */
+    async function escribirEnCarpeta(origen, anio, sub, archivos) {
+        let t; const limite = new Promise(r => { t = setTimeout(() => r({ ok: false, motivo: 'la carpeta no respondió' }), 40000); });
+        const escribir = async () => {
+            const h = hayApiCarpeta() ? await carpetaGuardada() : null;
+            if (!h || !mismaCarpeta(h.name, (estadoDe(origen) || {}).carpeta)) return { ok: false, motivo: 'la carpeta elegida no es la de la web' };
+            let q = 'prompt'; try { q = await h.queryPermission(OPC_CARPETA); } catch (e) { /* sin permiso */ }
+            if (q !== 'granted') return { ok: false, motivo: 'falta el permiso de la carpeta' };
+            if (!/^\d{4}$/.test(String(anio))) return { ok: false, motivo: 'no se conoce el año' };
+            const d = await (await h.getDirectoryHandle(String(anio), { create: true })).getDirectoryHandle(sub, { create: true });
+            for (const a of archivos) {
+                const f = await d.getFileHandle(a.nombre, { create: true }), w = await f.createWritable();
+                await w.write(a.bytes); await w.close();
+                if ((await f.getFile()).size !== a.bytes.byteLength) return { ok: false, motivo: 'lo escrito no quedó completo' };
+            }
+            return { ok: true };
+        };
+        try { return await Promise.race([escribir(), limite]); }
+        catch (e) { return { ok: false, motivo: (e && e.message) || 'no se pudo escribir' }; }
+        finally { clearTimeout(t); }
+    }
+    async function guardarRevisado(x) {
+        const van = x.archivos.filter(a => a.va), g = x.guardar;
+        if (!van.length || rv.ocupado) return;
+        rv.ocupado = true;
+        try {
+            const leidos = [];
+            for (const a of van) {
+                const b = await leerArchivo(x.id + '|' + a.k);
+                if (!b) return aviso('Falta la copia de «' + a.nombre + '»: descarga de nuevo el expediente.');
+                leidos.push({ a, bytes: new Uint8Array(b) });
+            }
+            const unen = leidos.filter(z => unible(z.a)), aparte = leidos.filter(z => !unible(z.a)), salida = [];
+            // una foto sola queda como foto, salvo que la web esperaba un PDF
+            if (unen.length > 1 || (unen.length === 1 && unen[0].a.tipo !== 'pdf' && extDe(g.archivos[0]) === 'pdf')) salida.push({ bytes: await unirPdf(unen), ext: 'pdf' });
+            else if (unen.length) salida.push({ bytes: unen[0].bytes, ext: unen[0].a.tipo });
+            aparte.forEach(z => salida.push({ bytes: z.bytes, ext: extDe(z.a.nombre) || 'bin' }));
+            const archivos = salida.map((z, i) => ({ nombre: 'ID' + g.num + (i ? ' anexo ' + (i + 1) : '') + '.' + z.ext, bytes: z.bytes }));
+            // puede que otra pestaña ya lo haya guardado mientras se unía
+            if (!leerCola().some(q => q.id === x.id && q.estado === 'revisar')) return pintarRevision();
+            const r = await escribirEnCarpeta(x.origen, g.anio, 'ID', archivos);
+            if (!r.ok) return aviso('No se guardó: ' + r.motivo + '.');
+            if (!aLaWeb(x.origen, { t: 'guardado', id: g.id, tipo: 'recibido', archivos: g.archivos, principal: archivos[0].nombre })) return aviso('Quedó en la carpeta, pero no se pudo avisar a la web.');
+            quitarFaltante(x.origen, g.id, 'recibido');
+            evento('revision', { expediente: x.exp, decision: 'guardado', marcados: van.map(a => a.nombre) });
+            if (rv) rv.vistos.add(x.id);
+            cambiarEnCola(x.id, { estado: 'guardado' }); borrarArchivos(x).catch(() => {});
+            if (rv) { pintar(); siguiente(); } else { depurarCola(); pintar(); }
+        } catch (e) { aviso('No se pudo guardar: ' + ((e && e.message) || e)); }
+        finally { if (rv) rv.ocupado = false; }
+    }
+    /* el firmado que faltaba: se saca del expediente por su número y se deja con el nombre que espera la web */
+    async function correrGuardarFirmado(p) {
+        const s = p.sol, falta = s.falta.firmado;
+        if (p.fase === 'buscar') {
+            paso(p, 'Buscando ' + s.exp + ' en la bandeja');
+            if (!(await abrir(p, s.exp))) return volver(p, 'aviso', s.exp + ' no está en tu bandeja de entrada: adjúntalo en la web.');
+        }
+        vigente(p);
+        const e = await esperar(expedienteDePagina, 30000); if (!e || !mismoExp(e, expDe(s))) alto('El expediente abierto no es ' + s.exp + '.');
+        paso(p, 'Buscando el documento firmado');
+        const docs = await esperar(documentos, 20000); if (!docs) alto('No encontré «Documentos en Trámite» en el expediente.');
+        const solo = t => String(t || '').split('/')[0].replace(/\D/g, ''), num = solo(s.docNum);
+        const firmados = docs.filter(d => d.ver && /FIRMADO/.test(d.estado) && solo(d.interno) === num);
+        if (!num || !firmados.length) return volver(p, 'aviso', 'No encontré en ' + s.exp + ' el documento firmado N° ' + (s.docNum || '(sin número)') + ': adjúntalo en la web.');
+        paso(p, 'Guardando el documento firmado');
+        const pdf = await pedirPdf(firmados[firmados.length - 1].ver); vigente(p);
+        const r = await escribirEnCarpeta(p.origen, falta.anio, 'Oficios y REX', [{ nombre: falta.archivos[0], bytes: deBase64(pdf.base64) }]);
+        if (!r.ok) return volver(p, 'aviso', 'ID ' + s.num + ' no se guardó: ' + r.motivo + '.');
+        if (!aLaWeb(p.origen, { t: 'guardado', id: s.id, tipo: 'firmado', archivos: falta.archivos })) alto('Quedó en la carpeta, pero no se pudo avisar a la web.');
+        quitarFaltante(p.origen, s.id, 'firmado');
+        return volver(p, 'listo', 'El firmado del ID ' + s.num + ' quedó guardado en la carpeta.');
+    }
+    function faltaFirma() {
+        const l = faltantes('firmado'), { origen } = origenActual(), p = leerPlan(), ocupado = !!(p && p.fase !== 'fin' && p.estado !== 'error');
+        if (!l.length) return '';
+        return avisoCarpeta(origen) + '<div class="grupo"><span>Falta crear la carpeta · ' + l.length + '</span></div>' + l.map(s => '<div class="ex"><div class="q"><b>ID ' + esc(s.num) + '</b> ' + pillFalta('falta carpeta', false, 'Falta guardar el firmado en el servidor') + '<small>' + esc(s.exp + ' · ' + s.nombre) + '</small></div>' +
+            '<button type="button" class="btn p sm" data-a="guardar-firmado" data-id="' + s.id + '"' + (ocupado || trabaCarpeta(origen) ? ' disabled' : '') + '>Guardar en carpeta</button></div>').join('');
+    }
     function llegadasLista(e) {
-        const cola = porRevisarCola();
+        const todas = porRevisarCola(), cola = todas.filter(x => !x.guardar), paraCarpeta = todas.filter(x => x.guardar), faltan = sinDescargar();
         let h = '';
         if (e && e.receptor) {
             const nv = gget(K_NUEVOS, null), l = pendientes(), n = l.length;
@@ -1674,10 +1808,14 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
                     '<p class="nota">' + (grupos ? 'Pulsa otro nombre para sumarlo, o el mismo para volver a todos.' : 'Al descargarlos quedan como leídos en el SGD. Todavía no se envían.') + '</p>';
             } else {
                 h += mas;
-                if (!cola.length) h += '<div class="nada">' + (nv && nv.revU === yoSgd() ? 'No hay expedientes sin leer de tus remitentes.' : 'Abre la bandeja de entrada y se revisa sola.') + '</div>';
+                if (!todas.length && !faltan.length) h += '<div class="nada">' + (nv && nv.revU === yoSgd() ? 'No hay expedientes sin leer de tus remitentes.' : 'Abre la bandeja de entrada y se revisa sola.') + '</div>';
             }
         }
         if (cola.length) h += '<div class="grupo"><span>Descargados, sin enviar · ' + cola.length + '</span></div>' + cola.map(x => filaCola(x, bt('quitar', ic('x', 12) + ' Quitar', 'sm', x.id))).join('');
+        const { origen } = origenActual();
+        if (paraCarpeta.length || faltan.length) h += avisoCarpeta(origen);
+        if (paraCarpeta.length) h += '<div class="grupo"><span>Descargados, sin guardar · ' + paraCarpeta.length + '</span></div>' + paraCarpeta.map(x => filaCola(x, bt('quitar', ic('x', 12) + ' Quitar', 'sm', x.id))).join('');
+        if (faltan.length) h += faltaLlegadas(faltan, !(e && e.receptor && pendientes().length) && !todas.length);
         return h;
     }
     /* lo que queda siempre a la vista en «Llegadas»: el botón de revisar y «Traer» */
@@ -1685,7 +1823,8 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         if (diag || eligiendo || rem || verQuitados || activa(pestanas(e)) !== 'llegadas' || hayBajada(p)) return '';
         const cola = porRevisarCola(), n = cola.length, todos = cola.every(x => !x.problema);    // «enviar» solo si todos se pueden enviar
         const traer = e && e.receptor && !(p && p.fase !== 'fin' && p.estado !== 'error');
-        return (n ? '<div class="accion">' + bt('revisar', ic('ojo') + ' ' + (n === 1 ? (todos ? 'Revisar y enviar el descargado' : 'Revisar el descargado') : (todos ? 'Revisar y enviar los ' : 'Revisar los ') + n), 'p w') + '</div>' : '') + (traer ? '<div class="traer">' + traerHTML() + '</div>' : '');
+        const guardan = n && cola.every(x => x.guardar), envian = todos && !cola.some(x => x.guardar);
+        return (n ? '<div class="accion">' + bt('revisar', ic('ojo') + ' ' + (guardan ? (n === 1 ? 'Revisar y guardar el descargado' : 'Revisar y guardar los ' + n) : n === 1 ? (envian ? 'Revisar y enviar el descargado' : 'Revisar el descargado') : (envian ? 'Revisar y enviar los ' : 'Revisar los ') + n), 'p w') + '</div>' : '') + (traer ? '<div class="traer">' + traerHTML() + '</div>' : '');
     }
     const filaID = (s, boton, nota) => '<div class="ex"><div class="q"><b>ID ' + esc(s.num) + '</b>' + (nota ? ' <span class="tag' + (nota === 'rechazado' ? ' mal' : '') + '">' + esc(nota) + '</span>' : '') + '<small title="' + esc(s.nombre) + '">' + esc(s.exp) + ' · ' + esc(s.nombre) + '</small></div>' + boton + '</div>';
     function despachoHTML(e) {
@@ -1715,7 +1854,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         const firma = e.porFirma || [], leido = lecturas(), enBandejaAhora = pagina() === 'bandeja' ? filas().map(tr => txt(celdaExp(tr) || '')) : [], p = leerPlan();
         const ocupado = !!(p && p.fase !== 'fin' && p.estado !== 'error');
         return carpetaHTML(e) + '<div class="encab"><span>Esperando firma: ' + firma.length + '</span>' + (firma.length ? '<button type="button" class="btn p sm" data-a="firmados-todos"' + (ocupado ? ' disabled' : '') + '>' + ic('lupa', 13) + ' Buscar todos</button>' : '') + '</div>' +
-            (firma.length ? firma.map(s => filaID(s, bt('firmado', 'Buscar el firmado', 'borde sm', s.id), leido[s.id] || (enBandejaAhora.some(t => mismoExp(t, expDe(s))) ? 'volvió' : ''))).join('') : '<div class="nada">Nada esperando firma.</div>');
+            (firma.length ? firma.map(s => filaID(s, bt('firmado', 'Buscar el firmado', 'borde sm', s.id), leido[s.id] || (enBandejaAhora.some(t => mismoExp(t, expDe(s))) ? 'volvió' : ''))).join('') : '<div class="nada">Nada esperando firma.</div>') + faltaFirma();
     }
     function descargar(origen, lista, abrirAl) {
         if (!lista.length) return false;
@@ -1847,6 +1986,55 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
             setTimeout(() => { if (esperando[id]) { delete esperando[id]; no(new Error('sin respuesta')); } }, 30000);
         }));
     }
+    const PDFLIB = 'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js';
+    let marcoUnir = null;
+    function unidor() {                                  // esto corre DENTRO del marco
+        addEventListener('message', async ev => {
+            const m = ev.data; if (!m || !m.gcu) return;
+            let va = '';
+            try {
+                const L = window.PDFLib, doc = await L.PDFDocument.create();
+                for (const z of m.partes) {
+                    va = z.nombre;
+                    if (z.tipo === 'pdf') {
+                        const o = await L.PDFDocument.load(z.bytes);
+                        (await doc.copyPages(o, o.getPageIndices())).forEach(h => doc.addPage(h));
+                    } else {
+                        const img = await createImageBitmap(new Blob([z.bytes])), esc = Math.min(1, 3000 / Math.max(img.width, img.height)), c = document.createElement('canvas');
+                        c.width = Math.round(img.width * esc); c.height = Math.round(img.height * esc);
+                        const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+                        const jpg = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.9)), foto = await doc.embedJpg(await jpg.arrayBuffer()), ancho = c.width > c.height ? 842 : 595, alto = ancho * c.height / c.width;
+                        doc.addPage([ancho, alto]).drawImage(foto, { x: 0, y: 0, width: ancho, height: alto });
+                    }
+                }
+                parent.postMessage({ gcu: m.gcu, bytes: await doc.save() }, '*');
+            } catch (e) { parent.postMessage({ gcu: m.gcu, error: 'no se pudo unir «' + va + '»: puede estar protegido o dañado; adjúntalo en la web' }, '*'); }
+        });
+    }
+    const uniendo = {};
+    function abrirUnidor() {
+        if (marcoUnir) return marcoUnir;
+        window.addEventListener('message', ev => {
+            const m = ev.data, p = m && m.gcu ? uniendo[m.gcu] : null; if (!p || (!m.bytes && !m.error)) return;
+            delete uniendo[m.gcu];
+            if (m.error) p.no(new Error(m.error)); else p.ok(new Uint8Array(m.bytes));
+        });
+        return (marcoUnir = new Promise(ok => {
+            const f = document.createElement('iframe');
+            f.setAttribute('aria-hidden', 'true'); f.tabIndex = -1;
+            f.style.cssText = 'position:fixed;left:-20000px;top:0;width:10px;height:10px;border:0';
+            f.srcdoc = '<script src="' + PDFLIB + '"><\/script><script>(' + String(unidor) + ')()<\/script>';
+            f.onload = () => ok(f);
+            document.documentElement.appendChild(f);
+        }));
+    }
+    function unirPdf(leidos) {
+        return abrirUnidor().then(f => new Promise((ok, no) => {
+            const id = nuevaClave(); uniendo[id] = { ok, no };
+            f.contentWindow.postMessage({ gcu: id, partes: leidos.map(z => ({ nombre: z.a.nombre, tipo: z.a.tipo, bytes: z.bytes })) }, '*');
+            setTimeout(() => { if (uniendo[id]) { delete uniendo[id]; no(new Error('no se pudo unir (sin respuesta); revisa la conexión')); } }, 60000);
+        }));
+    }
     const vistas = {};                                  // 'id|k' → { urls } de cada hoja, o { error }
     function anotarHojas(id, k, n) {
         const l = leerCola(), x = l.find(q => q.id === id), a = x && x.archivos.find(z => z.k === k);
@@ -1873,11 +2061,13 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
     function estadoCarpeta(x) {
         if (x.estado === 'enviado') return ['ok', ic('ok', 12) + 'Enviado'];
         if (x.estado === 'anotado') return ['ok', ic('ok', 12) + 'Anotado'];
+        if (x.estado === 'guardado') return ['ok', ic('ok', 12) + 'Guardado'];
+        if (x.guardar && x.estado === 'revisar' && !x.problema) return ['', 'ID ' + x.guardar.num];
         if (x.estado === 'no') return ['mal', 'No se envió'];
         if (x.problema) return ['mal', CORTO_MOTIVO[x.problema] || 'Con problema'];
         return ['', plural(x.archivos.length, 'archivo', 'archivos')];
     }
-    const yaDecidido = x => (x.estado === 'enviado' ? 'Ya se envió a Gestión.' : x.estado === 'anotado' ? 'Quedó anotado en Gestión, sin documento.' : 'Decidiste no enviarlo.');
+    const yaDecidido = x => (x.estado === 'guardado' ? 'Quedó guardado en la carpeta.' : x.estado === 'enviado' ? 'Ya se envió a Gestión.' : x.estado === 'anotado' ? 'Quedó anotado en Gestión, sin documento.' : 'Decidiste no enviarlo.');
     function abrirRevision(id) {
         const l = enRevision(); if (!l.length || !sombra) return;
         const x = l.find(q => q.id === id) || l.find(q => q.estado === 'revisar') || l[0];
@@ -1902,7 +2092,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         if (!x) { x = l.find(q => q.estado === 'revisar') || l[0]; if (!x) return cerrarRevision(); rv.id = x.id; rv.i = primerArchivo(x); }
         prepararHojas(x);
         const faltan = l.filter(q => q.estado === 'revisar').length;
-        sombra.getElementById('rvt').textContent = 'Revisar antes de enviar · ' + plural(l.length, 'expediente', 'expedientes');
+        sombra.getElementById('rvt').textContent = (l.every(q => q.guardar) ? 'Revisar antes de guardar · ' : l.some(q => q.guardar) ? 'Revisar · ' : 'Revisar antes de enviar · ') + plural(l.length, 'expediente', 'expedientes');
         sombra.getElementById('rvc').innerHTML = '<span>Expedientes</span><span>' + (faltan ? (faltan === 1 ? 'Falta 1' : 'Faltan ' + faltan) + ' de ' + l.length : 'No falta ninguno') + '</span>';
         const hijos = q => {
             if (q.estado !== 'revisar') return '<p class="nota">' + esc(yaDecidido(q) + (q.estado === 'no' && q.guardados ? ' Tus archivos siguen aquí.' : '')) + '</p>';
@@ -1911,9 +2101,9 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
                 const nota = !a.tipo ? 'no sirve en la web' : !sirveA(a) ? 'más de 8 MB' : a.va && !unible(a) ? 'va aparte: no se une' : '';
                 const num = a.va && unible(a) ? '<span class="num">' + (++n) + '</span>' : '<span class="num no">' + ic('doc', 11) + '</span>';
                 const mover = (acc, icono, titulo, apagado) => '<button type="button" data-a="' + acc + '" data-k="' + i + '" title="' + titulo + '" aria-label="' + titulo + ' ' + esc(a.nombre) + '"' + (apagado ? ' disabled' : '') + '>' + ic(icono, 12) + '</button>';
-                return '<div class="arch' + (i === rv.i ? ' ver1' : '') + '">' + num + '<input type="checkbox" data-rvf="' + i + '"' + (a.va ? ' checked' : '') + (sirveA(a) ? '' : ' disabled') + ' aria-label="Enviar ' + esc(a.nombre) + '">' +
+                return '<div class="arch' + (i === rv.i ? ' ver1' : '') + '">' + num + '<input type="checkbox" data-rvf="' + i + '"' + (a.va ? ' checked' : '') + (sirveA(a) ? '' : ' disabled') + ' aria-label="' + (q.guardar ? 'Guardar ' : 'Enviar ') + esc(a.nombre) + '">' +
                     '<div class="col"><button type="button" class="nom" data-a="rv-ver" data-k="' + i + '" title="' + esc(a.nombre) + '"><span><b>' + esc(a.nombre) + '</b><small>' + esc(peso(a.peso) + (a.hojas ? ' · ' + plural(a.hojas, 'hoja', 'hojas') : '') + (nota ? ' · ' + nota : '')) + '</small></span></button>' +
-                    (unible(a) ? '<button type="button" class="lee' + (a.leer ? ' si' : '') + '" data-a="rv-lee" data-k="' + i + '" aria-pressed="' + !!a.leer + '">' + (a.leer ? 'Leer' : 'No leer') + '</button>' + (a.hojas ? '<span class="cnt' + (a.leer ? '' : ' cero') + '">' + hojasQueLee(a) + ' de ' + plural(a.hojas, 'hoja', 'hojas') + '</span>' : '') : '') + '</div>' +
+                    (unible(a) && !q.guardar ? '<button type="button" class="lee' + (a.leer ? ' si' : '') + '" data-a="rv-lee" data-k="' + i + '" aria-pressed="' + !!a.leer + '">' + (a.leer ? 'Leer' : 'No leer') + '</button>' + (a.hojas ? '<span class="cnt' + (a.leer ? '' : ' cero') + '">' + hojasQueLee(a) + ' de ' + plural(a.hojas, 'hoja', 'hojas') + '</span>' : '') : '') + '</div>' +
                     (q.archivos.length > 1 ? '<div class="orden">' + mover('rv-subir', 'arriba', 'Subir', i === 0) + mover('rv-bajar', 'abajo', 'Bajar', i === q.archivos.length - 1) + '</div>' : '') + '</div>';
             }).join('');
         };
@@ -1925,7 +2115,8 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         }).join('');
         arbol.scrollTop = arriba;
         const pend = l.filter(q => q.estado === 'revisar').length, pie = sombra.getElementById('rvp');
-        if (x.estado !== 'revisar') pie.innerHTML = '<span class="van">' + (pend ? (pend === 1 ? 'Queda 1' : 'Quedan ' + pend) + ' por decidir' : 'Ya revisaste todo') + '</span>' + (pend ? bt('rv-luego', 'Siguiente por revisar', 'sm') : '') + bt('rv-cerrar', 'Cerrar', 'p sm');
+        if (x.estado === 'revisar' && x.guardar) pie.innerHTML = pieGuardar(x);
+        else if (x.estado !== 'revisar') pie.innerHTML = '<span class="van">' + (pend ? (pend === 1 ? 'Queda 1' : 'Quedan ' + pend) + ' por decidir' : 'Ya revisaste todo') + '</span>' + (pend ? bt('rv-luego', 'Siguiente por revisar', 'sm') : '') + bt('rv-cerrar', 'Cerrar', 'p sm');
         else {
             const n = marcadosEn(x), u = unidos(x).length, aparte = n - u;
             const sinLectura = u > 0 && !totalLeidas(unidos(x)), contadas = u > 0 && unidos(x).every(a => a.hojas);
@@ -1936,6 +2127,13 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
                 (copiable(x) ? bt('rv-anotar', 'Anotar sin documento y seguir', 'p') : x.problema ? '' : '<button type="button" class="btn p" data-a="rv-enviar"' + (n && !sinLectura ? '' : ' disabled') + '>' + ic('subir') + ' Enviar a Gestión y seguir</button>');
         }
         pintarVisor(x);
+    }
+    function pieGuardar(x) {
+        const van = x.archivos.filter(a => a.va), u = van.filter(unible).length, aparte = van.length - (u || 1), traba = trabaCarpeta(x.origen), donde = ' en la carpeta ' + x.guardar.anio + '\\ID';
+        const texto = !van.length ? (x.problema ? esc(x.texto) + ' Adjúntalo en la web.' : 'Marca al menos un archivo.')
+            : (u > 1 ? 'Se unen en <b>un solo PDF</b>: ID' + esc(x.guardar.num) + '.pdf,' : 'Queda como <b>ID' + esc(x.guardar.num) + '.' + esc(u ? van.filter(unible)[0].tipo : extDe(van[0].nombre)) + '</b>,') + donde + (aparte > 0 ? ' (' + plural(aparte, 'archivo va', 'archivos van') + ' como anexo)' : '') + '.';
+        return '<span class="van">' + texto + (traba ? ' <b class="falta">' + esc(traba.t) + '</b>' : '') + '</span>' + bt('rv-luego', 'Dejar para después', 'sm') +
+            (traba && traba.a ? bt('rv-' + traba.a, traba.b, 'p') : '<button type="button" class="btn p" data-a="rv-guardar"' + (van.length && !traba ? '' : ' disabled') + '>' + ic('subir') + ' Guardar en carpeta y seguir</button>');
     }
     // la vista previa solo se rehace si cambia el archivo: así el PDF no se recarga con cada marca
     function pintarVisor(x) {
@@ -1974,8 +2172,8 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         const fuera = a.fuera || [], lee = j => a.leer && fuera.indexOf(j) < 0;
         if (rv.h === undefined || rv.h >= vista.urls.length) { let j = 0; while (j < vista.urls.length - 1 && !lee(j)) j++; rv.h = lee(j) ? j : 0; }
         const izq = tira.scrollLeft;
-        tira.innerHTML = vista.urls.map((u, j) => '<div class="hj' + (lee(j) ? ' si' : '') + (j === rv.h ? ' on' : '') + '"><button type="button" class="mini" data-a="rv-hoja" data-k="' + j + '" title="Ver en grande" aria-label="Ver la hoja ' + (j + 1) + '"><img src="' + u + '" alt=""></button><small>Hoja ' + (j + 1) + '</small>' +
-            '<button type="button" class="lee' + (lee(j) ? ' si' : '') + '" data-a="rv-hlee" data-k="' + j + '" aria-pressed="' + lee(j) + '">' + (lee(j) ? 'Leer' : 'No leer') + '</button></div>').join('');
+        tira.innerHTML = vista.urls.map((u, j) => '<div class="hj' + (x.guardar ? ' solo' : lee(j) ? ' si' : '') + (j === rv.h ? ' on' : '') + '"><button type="button" class="mini" data-a="rv-hoja" data-k="' + j + '" title="Ver en grande" aria-label="Ver la hoja ' + (j + 1) + '"><img src="' + u + '" alt=""></button><small>Hoja ' + (j + 1) + '</small>' +
+            (x.guardar ? '' : '<button type="button" class="lee' + (lee(j) ? ' si' : '') + '" data-a="rv-hlee" data-k="' + j + '" aria-pressed="' + lee(j) + '">' + (lee(j) ? 'Leer' : 'No leer') + '</button>') + '</div>').join('');
         tira.scrollLeft = izq;
         if (rv.grande !== rv.h) verGrande(v, a, vista, clave, marca);
     }
@@ -2027,7 +2225,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         const ahora = Date.now(), l = leerCola(), fuera = [];
         let fechados = false;
         l.forEach(x => { if (x.estado === 'no' && !x.quitado) { x.quitado = ahora; fechados = true; } });
-        const queda = l.filter(x => { const sale = x.estado === 'enviado' || x.estado === 'anotado' || (x.estado === 'no' && ahora - x.quitado > SIETE_DIAS); if (sale) fuera.push(x); return !sale; });
+        const queda = l.filter(x => { const sale = x.estado === 'enviado' || x.estado === 'anotado' || x.estado === 'guardado' || (x.estado === 'no' && ahora - x.quitado > SIETE_DIAS); if (sale) fuera.push(x); return !sale; });
         if (!fechados && !fuera.length) return;
         fuera.forEach(x => { borrarArchivos(x).catch(() => {}); });
         guardarCola(queda);
@@ -2138,6 +2336,9 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
             cambiarEnCola(x.id, { archivos: x.archivos }); rv.i = j; return pintarRevision();
         }
         if (a === 'rv-enviar') return void enviarRevisado(x);
+        if (a === 'rv-guardar') return void guardarRevisado(x);
+        if (a === 'rv-elegir') return void elegirCarpeta().then(pintarRevision);
+        if (a === 'rv-permiso') return void darPermisoCarpeta().then(pintarRevision);
         if (a === 'rv-no') return preguntarNoEnviar(x);
         if (a === 'rv-anotar') { if (!aLaWeb(x.origen, { t: 'llegadas', filas: [filaPara(x, [])] })) return aviso('No se pudo dejar el envío para la web.'); return resolver(x, 'anotado'); }
         if (a === 'rv-denuevo') { cerrarRevision(); descargar(x.origen, [{ k: x.exp + '|m' + nuevaClave(), exp: x.exp, num: x.num, manual: true, remitente: x.remitente, ingreso: x.ingreso, fecha: x.fecha, otras: [] }], true); }
@@ -2146,7 +2347,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         const x = rv && leerCola().find(q => q.id === rv.id); if (!x || x.estado !== 'revisar') return;
         const i = Number(caja.dataset.rvf), f = x.archivos[i]; if (!f) return;
         if (caja.checked && marcadosEn(x) >= TOPE_WEB) { aviso('La web recibe hasta ' + TOPE_WEB + ' archivos.'); return pintarRevision(); }
-        f.va = caja.checked; asegurarLectura(x);
+        f.va = caja.checked; if (!x.guardar) asegurarLectura(x);
         cambiarEnCola(x.id, { archivos: x.archivos }); rv.i = i; pintarRevision();
     }
     /* — diagnóstico: casos, lo que detectó para marcar y lo que dejó pasar — */
@@ -2268,7 +2469,8 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         else if (a === 'agregar') agregarExpediente();
         else if (a === 'pestana') { verQuitados = false; verPestana(boton.dataset.q); arriba(); pintar(); }
         else if (a === 'actualizar') empezar({ tipo: 'llegadas', modo: 'cola', origen, fase: 'recargar' });
-        else if (a === 'quitar') { const x = enCola('revisar'); if (x) resolver(x, 'no'); }
+        else if (a === 'quitar') { const x = enCola('revisar'); if (x) { if (x.guardar) sacarDeCola(x); else resolver(x, 'no'); } }
+        else if (a === 'guardar-bajar') bajarParaGuardar(origen);
         else if (a === 'devolver') { const x = enCola('no'); if (x) devolver(x); pintar(); }
         else if (a === 'q-abrir') { depurarCola(); verQuitados = true; arriba(); pintar(); }
         else if (a === 'q-volver') { verQuitados = false; arriba(); pintar(); }
@@ -2290,7 +2492,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         if (!sombra) return;
         if (diag && !soyAdmin()) diag = null;
         const { origen, e } = origenActual(), p = leerPlan();
-        const nuevos = (e && e.receptor ? pendientes().length : 0) + porRevisarCola().length, desp = e ? (e.porDespachar || []).length : 0, volvio = volvieron(e).length;
+        const nuevos = (e && e.receptor ? pendientes().length : 0) + porRevisarCola().length + sinDescargar().length, desp = e ? (e.porDespachar || []).length : 0, volvio = volvieron(e).length;
         const insignia = (c, v, t) => (v ? '<b class="' + c + '" title="' + t + '">' + v + '</b>' : '');
         if (verQuitados && !(activa(pestanas(e)) === 'llegadas' && quitados().length)) verQuitados = false;
         sombra.getElementById('fab').innerHTML = logo(40) + (p && p.estado === 'error' && p.pest === PEST ? insignia('x', '!', 'Algo se detuvo: abre el panel') : '') +
@@ -2353,6 +2555,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         else if (a === 'traer') traerExpediente(origen);
         else if (alPulsarLlegadas(a, t, origen, p)) return;
         else if (a === 'firmado') { const s = de('porFirma'); if (s) empezar({ tipo: 'firmado', origen, sol: s, fase: 'buscar' }); }
+        else if (a === 'guardar-firmado') { const s = faltantes('firmado').find(x => x.id === id); if (s) empezar({ tipo: 'guardar', origen, sol: s, fase: 'buscar' }); }
         else if (a === 'firmados-todos') { const l = (e || {}).porFirma || []; if (l.length) empezar({ tipo: 'firmado', modo: 'todos', origen, cola: l.map(x => ({ id: x.id, num: x.num, anio: x.anio, expediente: x.expediente, exp: x.exp, nombre: x.nombre, doc: x.doc })), i: 0, res: {}, fase: 'buscar' }); }
         else if (a === 'carpeta-elegir') elegirCarpeta();
         else if (a === 'carpeta-permiso') darPermisoCarpeta();
