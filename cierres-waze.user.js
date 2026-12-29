@@ -8,7 +8,7 @@
 // @name:he      Cierres Waze
 // @name:it      Cierres Waze
 // @namespace    http://tampermonkey.net/
-// @version      22.4
+// @version      22.5
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/cierres-waze.user.js
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB4PSIwIiB5PSI0IiB3aWR0aD0iMjMiIGhlaWdodD0iNTYiIGZpbGw9IiMwMDYzQUYiLz48cmVjdCB4PSIyMyIgeT0iNCIgd2lkdGg9IjQxIiBoZWlnaHQ9IjU2IiBmaWxsPSIjRTcyRTM5Ii8+PHRleHQgeD0iMzIiIHk9IjQzIiBmb250LWZhbWlseT0iQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjUiIGZvbnQtd2VpZ2h0PSI3MDAiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiNmZmYiIHN0cm9rZT0iIzNhMGExMCIgc3Ryb2tlLXdpZHRoPSIxLjgiIHBhaW50LW9yZGVyPSJzdHJva2UiPkdHQjwvdGV4dD48L3N2Zz4=
@@ -5435,7 +5435,7 @@ applyDone: (ok,ko,total) => `✅ ${ok} OK${ko?' — '+ko+' error(es)':''} de ${t
             polyBtn:'✏️ Dibujar una zona',
             tipPolyBtn:'Dibuja un polígono en el mapa: se seleccionará todo segmento que quede dentro en más de la mitad',
             polyGateHint:'Selecciona segmentos en el mapa, o dibuja una zona.',
-            polyGateWhy:'Selecciona segmentos (o dibuja una zona) para configurar un cierre.',
+            polyGateWhy:'Selecciona segmentos (o dibuja una zona), o pulsa «Editar período» en el Método 2',
             polyDrawHint:'Dibuja la zona: un clic por vértice, doble clic para cerrar.',
             polyCancelled:'Dibujo cancelado.',
             polyZoomIn:'Acércate un poco antes de dibujar: la zona sería demasiado extensa.',
@@ -9676,6 +9676,8 @@ var WMECreneaux = (function () {
                    New York, « lundi » coché ferme le DIMANCHE soir. Ce n'est pas un
                    décalage d'affichage : cela change les jours réellement fermés. */
                 if (!dow[s.getDay()]) continue;
+                // [v22.5] la web pide fechas sueltas que «días de la semana» no puede expresar: solo esas
+                if (cfg.solofechas && cfg.solofechas.indexOf(s.getFullYear() + '-' + String(s.getMonth() + 1).padStart(2, '0') + '-' + String(s.getDate()).padStart(2, '0')) < 0) continue;
                 if (s > reDT) break;
 
                 list.push({ start: new Date(s), end: new Date(finOcc(s)) });
@@ -10142,6 +10144,8 @@ const readConfig=()=>({
     // Lue dans la variable et non dans le <select> : voir _holRegionVoulue. Le sélecteur
     // n'existe que dans les pays à fériés régionaux, la valeur doit survivre à son absence.
     holidayRegion:_holRegionVoulue,
+    // [v22.5] fechas sueltas de la web: valen solo mientras el Período siga con las fechas con que llegaron
+    solofechas:(_cwFechasWeb && _cwFechasWeb.iniF===($id('wct-rangestart')?.value||'') && _cwFechasWeb.finF===($id('wct-rangeend')?.value||''))?_cwFechasWeb.fechas:null,
     days:[0,1,2,3,4,5,6].map(i=>{const c=document.querySelector(`#wct-body .wct-chip[data-dow="${i}"]`);return c?.classList.contains('on')||false;}),
     activeTab:document.querySelector('#wct-body .wct-pane.on')?.id||'wct-tab-each',
     repntimes:$id('wct-rep-ntimes')?.value||'1',
@@ -10925,7 +10929,7 @@ const _eventoElegido = () => {
         set('wct-rangestart', ini.d); set('wct-starttime', ini.h);
         set('wct-rangeend',   fin.d); set('wct-endtime',   fin.h);
         _fechasBloquear(true);
-        if((_cwModo || 'web') === 'web') document.querySelector('#wct-body .wct-tab[data-target="wct-tab-cont"]')?.click();
+        if((_cwModo || 'web') === 'web'){ const h = _cwPerDe(_cwElegido); if(h) _cwHorario(h); else document.querySelector('#wct-body .wct-tab[data-target="wct-tab-cont"]')?.click(); }   // [v22.5] los días de la web no se pierden al enlazar el evento
         else _cwPeriodoModo();   // [v22.0] modos nuevos: se marca directamente
     } else {
         showToast('⚠️ El evento no trae fechas legibles: complétalas a mano', 4000, '#f57c00');
@@ -13285,7 +13289,7 @@ const _cwModAdjuntar = c => {
     _cwElegido = c; _cwCierreSel = c.id;
     _cwPonerDescripcion(c);
     _cwPonerPeriodo(c);
-    _cwPeriodoElegir('wct-tab-cont');
+    if (!_cwPerDe(c)) _cwPeriodoElegir('wct-tab-cont');
     try { _cwActualizarBloqueo(); _cwPaso2Estado(); } catch (e) { /* nada */ }
 };
 // «Crear mi evento»: pasa a «Cierre de la web» y deja elegido ese cierre
@@ -13928,15 +13932,38 @@ const _cwPeriodoElegir = id => {
     document.querySelectorAll('#wct-body .wct-pane').forEach(p => p.classList.toggle('on', p.id === id));
     try { _contSync(); } catch (e) { /* nada */ }
 };
-// h = { per:'dia'|'cont', iniF, iniH, finF, finH, dias:[0..6] }
+// [v22.5] el horario que la web manda además de las fechas: «cada día» (con sus días) o «se repite»; null = continuo
+function _cwPerDe(c) {
+    if (!c) return null;
+    if (c.propio) return c;
+    return c.per && typeof c.per === 'object' && (c.per.per === 'dia' || c.per.per === 'rep') ? c.per : null;
+}
+const _CW_DIAS = ['domingos', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábados'];
+function _cwDiasTxt(dias) {
+    if (!dias || dias.length === 7) return 'todos los días';
+    const o = [1, 2, 3, 4, 5, 6, 0].filter(i => dias.includes(i));
+    if (o.join() === '1,2,3,4,5') return 'de lunes a viernes';
+    const n = o.map(i => _CW_DIAS[i]);
+    return 'solo ' + (n.length > 1 ? n.slice(0, -1).join(', ') + ' y ' + n[n.length - 1] : n[0]);
+}
+const _cwDiasMarcados = () => [0, 1, 2, 3, 4, 5, 6].filter(i => { const c = document.querySelector('#wct-body .wct-chip[data-dow="' + i + '"]'); return !!(c && c.classList.contains('on')); });
+var _cwFechasWeb = null;   // [v22.5] fechas sueltas de la web ({iniF, finF, fechas}); null = las que den las fechas y los días
+// h = { per:'dia'|'cont'|'rep', iniF, iniH, finF, finH, dias:[0..6], mas, fechas, n, cada, unidad }
 const _cwHorario = h => {
     const set = (id, v) => { const e = $id(id); if (e && v) e.value = v; };
     set('wct-rangestart', h.iniF); set('wct-starttime', h.iniH); set('wct-rangeend', h.finF); set('wct-endtime', h.finH);
+    _cwFechasWeb = h.per === 'dia' && Array.isArray(h.fechas) && h.fechas.length ? { iniF: h.iniF, finF: h.finF, fechas: h.fechas } : null;
+    if (h.per === 'dia' || h.per === 'rep') {
+        ['wct-hol-skip', 'wct-hol-only', 'wct-hol-add'].forEach(id => { const e = $id(id); if (e) e.checked = false; });
+        _timeMode = 'end';   // «cada día» y «se repite» usan hora de término, no duración
+        set('wct-dur-day', String(h.mas || 0));   // días que dura de más cada cierre
+    }
     if (h.per === 'dia') {
         document.querySelectorAll('#wct-body .wct-chip[data-dow]').forEach(c => _chipSet(c, !h.dias || h.dias.includes(Number(c.dataset.dow))));
-        ['wct-hol-skip', 'wct-hol-only', 'wct-hol-add'].forEach(id => { const e = $id(id); if (e) e.checked = false; });
-        _timeMode = 'end';   // «cada día» usa hora de término, no duración
         _cwPeriodoElegir('wct-tab-each');
+    } else if (h.per === 'rep') {
+        set('wct-rep-ntimes', String(h.n || 1)); set('wct-rep-every', String(h.cada || 1)); set('wct-rep-unit', h.unidad || 'day');
+        _cwPeriodoElegir('wct-tab-repeat');
     } else _cwPeriodoElegir('wct-tab-cont');
     try { refreshSmallPreview(); } catch (e) { /* nada */ }
 };
@@ -13953,7 +13980,8 @@ const _cwPonerPeriodo = c => {
         const set = (id, v) => { const e = $id(id); if (e && v) e.value = v; };
         set('wct-rangestart', c.iniF); set('wct-starttime', c.iniH);
         set('wct-rangeend', c.finF);   set('wct-endtime', c.finH);
-        if (c.propio) _cwHorario(c); else document.querySelector('#wct-body .wct-tab[data-target="wct-tab-cont"]')?.click();
+        // [v22.5] con los días de la web. La pestaña se marca directamente: sin segmentos está gris y un clic no hace nada
+        { const h = _cwPerDe(c); if (h) _cwHorario(h); else { _cwFechasWeb = null; _cwPeriodoElegir('wct-tab-cont'); } }
         // bloqueadas como cuando hay evento elegido, con su botón «🔓 Editar fechas» (que normalmente solo sale con evento)
         _fechasBloquear(true);
         const u = $id('wct-ev-unlock'); if (u) u.style.display = '';
@@ -13972,8 +14000,8 @@ const _cwEnlazar = (ev, c) => {
     if (_reasonAntesEvento === null) _reasonAntesEvento = '';   // [v14] el texto de la caja lo escribió la extensión (cierre anterior): no es «lo previo» que se restaura al soltar el evento
     _eventoElegido(); _eventoEstado(); refreshSmallPreview();
     _cwPonerDescripcion(c); _cwBotonModo('recargar');
+    { const h = _cwPerDe(c); if (h) _cwHorario(h); }   // [v22.0 · v22.5] «Cada día» / «Se repite» / «Continuo» como está en la web o en el formulario
     if (c && c.propio) {
-        _cwHorario(c);   // [v22.0] «Cada día» / «Continuo» tal como se eligió en el formulario
         if (ev && ev.id && !_cwProvisorio(ev.id)) { try { GM_setValue(_CW_PROPIO_K, {}); } catch (e) { /* nada */ } }   // guardado: el formulario no vuelve a abrirse con estos datos
     }
     _cwEstado('✔ Enlazado al evento de Waze «' + (ev.names?.[0]?.value || ev.id) + '»', '#2e7d32');
@@ -14287,6 +14315,8 @@ const _cwPeriodoTxt = p => {
     return _cwFechaCorta(p.iniF) + ' ' + p.iniH + ' → ' + (mismoDia ? '' : _cwFechaCorta(p.finF) + ' ') + p.finH;
 };
 // El botón «Cambiar a «Cada día»» del cartel: deja el Período en esa pestaña con las mismas fechas y horas, todos los días marcados, para que el analista revise y vuelva a pulsar Enviar.
+// [v22.5] días que la web pide para el cierre que se está trabajando, o null si no los dice
+const _cwDiasWeb = () => { const h = _cwPerDe((_plan && _plan.c) || _cwElegido); return h && h.per === 'dia' && h.dias && h.dias.length < 7 ? h.dias : null; };
 const _cwCambiarCadaDia = async p => {
     try {
         const pestana = id => document.querySelector('#wct-body .wct-tab[data-target="' + id + '"]');
@@ -14301,12 +14331,15 @@ const _cwCambiarCadaDia = async p => {
         const fin = $id('wct-mode-end'); if (fin && fin.style.display === 'none') { const tg = $id('wct-time-toggle'); if (tg) { tg.click(); await _cwEspera(100); } }   // hora de FIN (no duración)
         set('wct-rangestart', p.iniF); set('wct-starttime', p.iniH); set('wct-rangeend', p.finF); set('wct-endtime', p.finH);
         levantar();
-        const todos = $id('wct-sc-all'); if (todos) todos.click();
+        // [v22.5] si la web dice qué días, se marcan esos; si no lo dice, todos
+        const web = _cwDiasWeb();
+        if (web) document.querySelectorAll('#wct-body .wct-chip[data-dow]').forEach(c => _chipSet(c, web.includes(Number(c.dataset.dow))));
+        else { const todos = $id('wct-sc-all'); if (todos) todos.click(); }
         if (gris) { try { refreshCfgGate(); } catch (e) { /* nada */ } }
         const quedo = !!($id('wct-tab-each') && $id('wct-tab-each').classList.contains('on'));
         if (!quedo) { showToast('⚠️ No pude cambiar el Período a «Cada día»: hazlo a mano en la pestaña «Cada día»', 6000, '#e53935'); return; }
         try { refreshSmallPreview(); } catch (e) { /* nada */ }
-        showToast('📆 Período en «Cada día»: ' + _cwFechaCorta(p.iniF) + ' al ' + _cwFechaCorta(p.finF) + ', ' + p.iniH + ' → ' + p.finH + ', todos los días. Revísalo y vuelve a pulsar «Enviar».', 8000, '#1565c0');
+        showToast('📆 Período en «Cada día»: ' + _cwFechaCorta(p.iniF) + ' al ' + _cwFechaCorta(p.finF) + ', ' + p.iniH + ' → ' + p.finH + ', ' + _cwDiasTxt(web) + '. Revísalo y vuelve a pulsar «Enviar».', 8000, '#1565c0');
     } catch (e) { log('cw cambiar a cada día: ' + e.message); showToast('⚠️ No pude cambiar el Período: hazlo a mano en la pestaña «Cada día»', 6000, '#e53935'); }
 };
 // [v17.5] cartel de 720 px: sin alerta = evento+cifras en una línea, horario con «✔ igual a la web»; con alerta = franja roja «ERROR: el período está en «Continuo»», pregunta y dos botones grandes (Sí, es diario / No, es continuo).
@@ -14345,7 +14378,7 @@ const _cwCartelEnvio = d => new Promise(listo => {
         if (d.alerta) {
             const a = d.alerta, i0 = String(a.fIni).split(' '), i1 = String(a.fFin).split(' ');
             const rango = i0[1] === i1[1] ? 'del <b>' + e(i0[0]) + ' al ' + e(a.fFin) + '</b>' : 'del <b>' + e(a.fIni) + ' al ' + e(a.fFin) + '</b>';
-            h += '<p class="preg2">Este cierre parece <span class="mar">DIARIO</span>: el Período dice <b>' + e(a.hIni) + ' → ' + e(a.hFin) + '</b> ' + rango + '. ¿Cambiar a «Cada día»?</p>';
+            h += '<p class="preg2">Este cierre parece <span class="mar">DIARIO</span>: el Período dice <b>' + e(a.hIni) + ' → ' + e(a.hFin) + '</b> ' + rango + '. ¿Cambiar a «Cada día»' + (a.diasTxt ? ' (' + e(a.diasTxt) + ')' : '') + '?</p>';
         } else {
             h += '<div class="bloque"><b>' + e(d.bloque.txt) + '</b><span class="chip' + (d.bloque.chipDia ? ' dia' : '') + '">' + e(d.bloque.chip) + '</span>' + (d.coincide ? '<span class="ok">✔ igual a la web</span>' : '') + '</div>';
             if (d.difiere) h += '<div class="dif">⚠ ' + e(d.difiere) + '</div>';
@@ -14649,8 +14682,24 @@ const _cwCrearEvento = async c => {
         }
         _cwReg('botón de crear: «' + String(crear.textContent || '').replace(/\s+/g, ' ').trim() + '» (' + crear.tagName.toLowerCase() + ') → clic');
         _cwPendAntes = _cwPendientes(); crear.click();   // [v16.8] cuántos cambios sin guardar había antes del borrador
-        const ini = await _cwEsperar(() => _cwTodos().find(e => e.id === 'mte-start-date' && _cwVisible(e)), 8000);
-        if (!ini) { _cwReg('el formulario NO apareció (no hay mte-start-date visible); pestaña Eventos abierta: ' + _cwEventosAbierta()); _cwEstado('No se abrió el formulario del evento: créalo a mano.', '#e65100'); return; }
+        let ini = await _cwEsperar(_cwFormEvento, 8000);
+        if (!ini) {
+            // [v22.5] a veces Waze abre el formulario y lo cierra solo: se reintenta UNA vez antes de pedir crearlo a mano
+            _cwReg('el formulario no apareció (no hay mte-start-date visible); pestaña Eventos abierta: ' + _cwEventosAbierta() + ' → se reintenta una vez');
+            _cwEstado('El formulario del evento no abrió: probando otra vez…', '#1565c0');
+            await _cwEspera(1500);
+            ini = _cwFormEvento();   // pudo aparecer tarde: entonces no se pulsa de nuevo
+            if (!ini) {
+                if (!(await _cwPartirDeLaLista())) return;
+                // el primer intento no debe dejar un borrador, que sería un segundo evento
+                const n = _cwPendientes();
+                if (_cwPendAntes != null && n != null && n > _cwPendAntes) _cwReg('se deshace lo que dejó el primer intento: cambios pendientes ' + (await _cwDeshacerHasta(_cwPendAntes)) + ' (antes había ' + _cwPendAntes + ')');
+                const otra = await _cwEsperar(() => _cwBotonTxt(reCrear), 6000);
+                if (otra) { _cwReg('segundo intento: clic en «Crear evento»'); otra.click(); ini = await _cwEsperar(_cwFormEvento, 8000); }
+                else _cwReg('segundo intento: NO encontré el botón de crear');
+            }
+        }
+        if (!ini) { _cwReg('el formulario NO apareció tras dos intentos; pestaña Eventos abierta: ' + _cwEventosAbierta()); _cwEstado('No se abrió el formulario del evento: créalo a mano.', '#e65100'); return; }
         _cwReg('formulario abierto');
         { const idNuevo = _cwIdForm(), tit = _cwTituloForm();   // [v17.0] un borrador nuevo dice «Crear evento» y tiene ID negativo; si no, no se escribe nada
           if ((idNuevo && !idNuevo.startsWith('-')) || /^editar/i.test(tit)) { _cwReg('ERROR: el formulario abierto NO es un borrador nuevo («' + tit + '» ' + idNuevo + '): no se escribe nada'); _cwEstado('⚠ Se abrió un formulario que no es de un evento nuevo («' + tit + '»). No escribí nada.', '#c62828'); return; } }
@@ -22700,6 +22749,8 @@ const doInjectFab=(silent)=>{
             if(hasSeg){
                 if(lastConfig) applyConfig(lastConfig);
                 _cwPeriodoContinuo();   // [v16.3] el Período no hereda la pestaña de la vez anterior: parte en «Continuo»
+                // [v22.5] salvo con un cierre de la web «Cada día» o «Se repite»: vuelve como se validó la última vez o como está en la web
+                { const h = _cwPerDe(_cwElegido); if (h) { if (lastConfig && Number(lastConfig.cwCierre) === Number(_cwElegido.id)) applyConfig(lastConfig, true); else _cwHorario(h); } }
                 refreshMTE(); refreshSmallPreview();
             }
             if(_contActif()) renderContPane();   // [v16.3] al abrir, el aviso de Continuo se calcula con las fechas que hay ahora
@@ -23597,7 +23648,7 @@ const _planHorarioDesde = lista => {
 const _planFaltaTxt = v => (v.iniF ? _cwFechaCorta(v.iniF) + ' ' : '') + (v.iniH || '¿?') + ' → ' + (v.finF ? _cwFechaCorta(v.finF) + ' ' : '') + (v.finH || '¿?') + ' · FALTA ' + String(v.falta).toUpperCase();
 // [v22.3] un dato que falta en un tramo no se rellena: la ventana no se puede enviar hasta corregirlo en la web
 const _planAvisoFalta = v => showToast('⛔ A un tramo de ' + v.id + ' le falta ' + v.falta + '. Edita el cierre en la web, guárdalo y vuelve a elegirlo aquí.', 9000, '#c62828');
-const _planVentTxt = v => v.falta ? _planFaltaTxt(v) : v.general ? (_planHorarioTxt || 'horario general del cierre') : v.diario ? 'cada día ' + v.iniH + ' → ' + v.finH + ', ' + _cwFechaCorta(v.iniF) + ' al ' + _cwFechaCorta(v.finF) : _srcVentTxt(v.iniF + ' ' + v.iniH, v.finF + ' ' + v.finH);
+const _planVentTxt = v => v.falta ? _planFaltaTxt(v) : v.general ? (_planHorarioTxt || 'horario general del cierre') : v.diario ? 'cada día ' + v.iniH + ' → ' + v.finH + ', ' + _cwFechaCorta(v.iniF) + ' al ' + _cwFechaCorta(v.finF) + (v.dias ? ' (' + _cwDiasTxt(v.dias) + ')' : '') : _srcVentTxt(v.iniF + ' ' + v.iniH, v.finF + ' ' + v.finH);
 const _planCalzadaTxt = t => _planUnSentido(t) ? 'solo calzada ' + String(t.calzada).trim().toLowerCase() : '';
 const _planTramoTxt = t => `${t.calle}${t.altura ? ' ' + t.altura : ''}`;
 const _planEnCola = vid => !!_plan && queue.some(e => e.planVent === vid && Number(e.config && e.config.cwCierre) === Number(_plan.c.id));
@@ -24099,10 +24150,14 @@ const _planRender = (forzar) => {
         : (ventActual ? `✔ Tramos de <b>${ventActual.id}</b> listos. Pulsa «📥 Enviar ${ventActual.id} a la cola»: después sigue la siguiente ventana.` : '✔ Todas las ventanas están en la cola: ya puedes Aplicar.'))}</div>`;
     p.ventanas.forEach(v => {
         const ts = p.tramos.filter(t => t.ventana === v.id && !t.libre), conDibujo = ts.filter(t => _plan.hechos[t.id]), algunoVisible = conDibujo.some(t => !_planOcultos.has(t.id)), listos = ts.filter(_planListo).length, ign = ts.filter(_planIgnorado).length, enCola = _planEnCola(v.id), abierta = !_cwBloqueado && ventAbierta(v);
+        // [v22.5] «Editar período»: solo en el plan sin ventanas (con V1, V2… las fechas vienen de la web)
+        const nTom = ts.reduce((a, t) => a + ((_plan.hechos[t.id] && _plan.hechos[t.id].ids.length) || 0), 0);
+        const bPer = (v.general && nTom) ? `<button type="button" class="wct-btn wct-btn-primary wct-btn-sm" data-plan-periodo="${v.id}"${(_planOcupado || _cwBloqueado) ? ' disabled' : ''} title="Vuelve a dibujar en el mapa los tramos ya tomados para que puedas cambiar las fechas del Período${enCola ? '; lo que enviaste se quita de la cola y lo envías de nuevo' : ''}">Editar período</button>` : '';
         h += `<div class="wct-plan-v" style="--c:${_planColor(v.id)}" data-plan-tog="${v.id}" title="Mostrar u ocultar esta ventana"><span class="wct-plan-chev">${abierta ? '▼' : '▶'}</span><span>${v.general ? 'Tramos' : v.id}</span><span style="font-weight:400">${escHtml(_planVentTxt(v))}</span><span class="sp" style="flex:1"></span>`
           + (conDibujo.length ? `<span class="wct-src-meta" title="Dibujo en el mapa">mapa</span><button type="button" class="wct-sw${algunoVisible ? ' on' : ''}" style="--c:${_planColor(v.id)}" role="switch" aria-checked="${algunoVisible}" data-plan-eyev="${v.id}" title="${algunoVisible ? 'Ocultar' : 'Mostrar'} el dibujo de todos los tramos de ${v.id}"></button> ` : '')
           + (enCola ? '<span class="wct-src-queued">✔ en cola' + (listos < ts.length ? ' · falta ' + (ts.length - listos) + ' tramo(s)' : '') + '</span>' : `<span class="wct-src-meta">${listos}/${ts.length} tramos${ign ? ' · ' + ign + ' ignorado(s)' : ''}</span>`) + `</div>`;
-        if (!abierta) return;
+        const filaEnCola = (enCola && bPer) ? `<div class="wct-plan-acc" style="padding:4px 6px"><span style="flex:1"></span>${bPer}</div>` : '';
+        if (!abierta) { h += filaEnCola; return; }
         ts.forEach(t => {
             const d = _plan.hechos[t.id], act = sig && sig.id === t.id, listo = _planListo(t);
             const f = _planPlayFallos.find(x => x.tid === t.id);
@@ -24174,12 +24229,13 @@ const _planRender = (forzar) => {
         const todos = ts.length && ts.every(_planListo);
         if (todos && !enCola) {
             const nSeg = ts.reduce((a, t) => a + ((_plan.hechos[t.id] && _plan.hechos[t.id].ids.length) || 0), 0);
-            h += `<div class="wct-plan-acc" style="padding:4px 6px"><span class="wct-src-meta">Se enviarán <b>${nSeg}</b> segmento(s) con ${escHtml(_planVentTxt(v))}${ign ? ' · ' + ign + ' tramo(s) ignorado(s)' : ''}</span><span style="flex:1"></span><button type="button" class="wct-btn wct-btn-success wct-btn-sm" data-plan-env="${v.id}"${(_planOcupado || _cwBloqueado) ? ' disabled' : ''} title="${_cwBloqueado ? 'Primero crea o elige el evento de este cierre en Waze' : 'Crea las entradas de la cola con las fechas de ' + v.id}">📥 Enviar ${v.general ? 'todo' : v.id} a la cola</button></div>`;
+            h += `<div class="wct-plan-acc" style="padding:4px 6px"><span class="wct-src-meta">Se enviarán <b>${nSeg}</b> segmento(s) con ${escHtml(_planVentTxt(v))}${ign ? ' · ' + ign + ' tramo(s) ignorado(s)' : ''}</span><span style="flex:1"></span>${bPer}<button type="button" class="wct-btn wct-btn-success wct-btn-sm" data-plan-env="${v.id}"${(_planOcupado || _cwBloqueado) ? ' disabled' : ''} title="${_cwBloqueado ? 'Primero crea o elige el evento de este cierre en Waze' : 'Crea las entradas de la cola con las fechas de ' + v.id}">📥 Enviar ${v.general ? 'todo' : v.id} a la cola</button></div>`;
         }
+        h += filaEnCola;
     });
     const libres = p.tramos.filter(t => t.libre);
     if (libres.length) h += `<div class="wct-plan-w">ℹ️ ${libres.length} tramo(s) sin calle (texto libre): ubícalos a mano. ${libres.map(t => escHtml(t.libre)).join(' · ')}</div>`;
-    h += `<div class="wct-plan-vs"><b>Plan vs cola</b>${p.ventanas.map(v => `<div>${_planEnCola(v.id) ? '✔' : '✖'} <b>${v.general ? 'Tramos' : v.id}</b> ${escHtml(_planVentTxt(v))} — ${_planEnCola(v.id) ? 'en cola' : '<span style="color:#c62828">sin cargar</span>'}</div>`).join('')}<div class="wct-src-meta" style="margin-top:3px">${p.multi === false ? 'El horario es el del <b>Período</b> de arriba (con 🔓 Editar fechas lo cambias); se aplica al enviar a la cola.' : 'Las fechas y horas de cada ventana vienen de la ficha del cierre en la web; se aplican al enviar la ventana a la cola.'}</div></div>`;
+    h += `<div class="wct-plan-vs"><b>Plan vs cola</b>${p.ventanas.map(v => `<div>${_planEnCola(v.id) ? '✔' : '✖'} <b>${v.general ? 'Tramos' : v.id}</b> ${escHtml(_planVentTxt(v))} — ${_planEnCola(v.id) ? 'en cola' : '<span style="color:#c62828">sin cargar</span>'}</div>`).join('')}<div class="wct-src-meta" style="margin-top:3px">${p.multi === false ? 'El horario es el del <b>Período</b> de arriba (con «Editar período» lo cambias); se aplica al enviar a la cola.' : 'Las fechas y horas de cada ventana vienen de la ficha del cierre en la web; se aplican al enviar la ventana a la cola.'}</div></div>`;
     // No se reemplaza el panel (se cerraría la lista desplegable) mientras un <select> tiene el foco, ni si el contenido es idéntico
     const foco = document.activeElement;
     if (!forzar && foco && /^(SELECT|INPUT)$/.test(foco.tagName) && host.contains(foco)) { _planPendiente = true; return; }
@@ -24745,7 +24801,7 @@ const _planAplicarDiarios = c => { if (c && c.plan && Array.isArray(c.plan.venta
 const _planPonerPeriodo = v => {
     if (v.general) return;   // cierre normal: el Período se deja EXACTAMENTE como está (puede ser «cada día», «repetir»…)
     // [v22.1] la pestaña se marca directamente (sin segmentos seleccionados está gris y un clic no hace nada) y las ventanas diarias van en «Cada día»
-    _cwHorario({ per: v.diario ? 'dia' : 'cont', iniF: v.iniF, iniH: v.iniH, finF: v.finF, finH: v.finH, dias: [0, 1, 2, 3, 4, 5, 6] });
+    _cwHorario({ per: v.diario ? 'dia' : 'cont', iniF: v.iniF, iniH: v.iniH, finF: v.finF, finH: v.finH, dias: v.dias || _cwDiasWeb() || [0, 1, 2, 3, 4, 5, 6] });
     ['wct-rangestart', 'wct-starttime', 'wct-rangeend', 'wct-endtime'].forEach(id => { const e = $id(id); if (e) { e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); } });
     refreshSmallPreview();
 };
@@ -24761,6 +24817,45 @@ const _planMedirVista = async seg => {
     _planVista = { w: Math.max((ex[2] - ex[0]) * 0.75, 0.002), h: Math.max((ex[3] - ex[1]) * 0.75, 0.002) };   // 75 %: un segmento pegado al borde no siempre se carga
     log('plan: vista medida ' + _planVista.w.toFixed(5) + '° × ' + _planVista.h.toFixed(5) + '°');
     return _planVista;
+};
+// [v22.5] «Editar período»: dibuja en el mapa todo lo ya tomado por tramos (sin selección el bloque Período queda gris), quita de la cola lo que
+// todavía no se aplicó (para que «Enviar … a la cola» vuelva a salir) y deja las fechas sin candado. Las calles no se vuelven a elegir.
+const _planEditarPeriodo = async vid => {
+    if (!_plan || _planOcupado) return;
+    if (_cwBloqueado) { showToast('🔒 Primero completa el PASO 1: crea o elige el evento de este cierre en Waze', 4500, '#e53935'); return; }
+    if (_applyRunning) return;
+    if (_planEdicionBloqueada(vid)) { showToast('⚠️ Ya fue aplicada: el período no se puede cambiar', 5000, '#f57c00'); return; }
+    const tr = _plan.p.tramos.filter(t => t.ventana === vid && !t.libre && _plan.hechos[t.id]);
+    const ids = [...new Set(tr.flatMap(t => _plan.hechos[t.id].ids.map(Number)))];
+    if (!ids.length) return;
+    const cid = Number(_plan.c.id);
+    _planOcupado = true; _planEditando = null; _planWarn = null; _planActivoId = null; _planRedibujar();
+    let listo = false, quitadas = 0;
+    try {
+        const vistaAntes = await _planVistaActual();
+        if (_polyZone) _zoneEffacerTout();   // una zona dibujada antes dejaría el bloque gris («la selección ya no es la de la zona»)
+        const movio = !ids.every(id => getSegById(id));
+        if (movio) {   // tramos lejos entre sí: se recorren las vistas donde se tomó cada uno, sumando a la selección
+            const vistas = tr.flatMap(t => { const d = _plan.hechos[t.id]; return (d.vistas && d.vistas.length) ? d.vistas : (d.vista ? [d.vista] : []); });
+            if (vistas.length) await _planAcumular(ids, vistas);
+        }
+        const vivos = ids.filter(id => getSegById(id));
+        if (!vivos.length) { showToast('⚠️ Esos segmentos no están cargados en el mapa: acércate a la zona y vuelve a intentar', 5000, '#f57c00'); return; }
+        await sdk.Editing.setSelection({ selection: { ids: vivos, objectType: 'segment' } }); await _wmeSelection();
+        if (movio && vistaAntes) await _planMoverA(vistaAntes.lon, vistaAntes.lat, vistaAntes.z);
+        queue.filter(e => e.planVent === vid && Number(e.config && e.config.cwCierre) === cid).forEach(e => { const i = queue.indexOf(e); if (i >= 0) { queue.splice(i, 1); quitadas++; } });
+        if (quitadas) renderQueue();
+        listo = true;
+    } catch (e) { log('plan editar período: ' + e.message); showToast('⚠️ No se pudo editar el período: ' + e.message, 5000, '#e53935'); }
+    finally {
+        _planOcupado = false;
+        if (listo) { _fechasBloquear(false); }
+        try { refreshCfgGate(); refreshSmallPreview(); } catch (e) { /* nada */ }
+        _planPintar(); _planRedibujar(true);
+    }
+    if (!listo) return;
+    try { $id('wct-rangestart')?.scrollIntoView({ block: 'center' }); } catch (e) { /* nada */ }
+    showToast('📅 Cambia la fecha en el Período y pulsa «📥 Enviar todo a la cola»' + (quitadas ? ' (se quitó de la cola lo que habías enviado)' : ''), 7000, '#1565c0');
 };
 // «Enviar Vn a la cola»: una entrada con las fechas de la ventana, invocando el «Validar y añadir a la cola» de siempre (en ambos sentidos, como siempre)
 const _planEnviar = async vid => {
@@ -24830,18 +24925,20 @@ const _planConfirmarEnvio = async vid => {
         if (aviso) {
             const med = new Date(Date.UTC(+p.iniF.slice(0, 4), +p.iniF.slice(5, 7) - 1, +p.iniF.slice(8, 10) + Math.floor(aviso.dias / 2)));
             const h2 = m => Math.round(m / 60);
-            d.alerta = { dias: aviso.dias, n0: aviso.n0, n1: aviso.n1, contMin: aviso.contMin, hIni: p.iniH, hFin: p.finH, fIni: _cwFechaCorta(p.iniF), fFin: _cwFechaCorta(p.finF), fMed: _cwFechaCorta(med.toISOString().slice(0, 10)), hCont: h2(aviso.contMin), hDiario: h2(aviso.diarioMin), hMas: h2(aviso.contMin - aviso.diarioMin) };
-            d.botones = [{ k: 'dia', txt: 'Sí, es diario', sub: 'Cambiar a «Cada día»', cls: 'si', grande: true }, { k: 'si', txt: 'No, es continuo', sub: 'Enviar tal cual', cls: 'no', grande: true }, cancelar];
+            d.alerta = { dias: aviso.dias, n0: aviso.n0, n1: aviso.n1, contMin: aviso.contMin, hIni: p.iniH, hFin: p.finH, fIni: _cwFechaCorta(p.iniF), fFin: _cwFechaCorta(p.finF), fMed: _cwFechaCorta(med.toISOString().slice(0, 10)), hCont: h2(aviso.contMin), hDiario: h2(aviso.diarioMin), hMas: h2(aviso.contMin - aviso.diarioMin), diasTxt: _cwDiasWeb() ? _cwDiasTxt(_cwDiasWeb()) : '' };
+            d.botones = [{ k: 'dia', txt: 'Sí, es diario', sub: 'Cambiar a «Cada día»' + (_cwDiasWeb() ? ' · ' + _cwDiasTxt(_cwDiasWeb()) : ''), cls: 'si', grande: true }, { k: 'si', txt: 'No, es continuo', sub: 'Enviar tal cual', cls: 'no', grande: true }, cancelar];
             const k = await _cwCartelEnvio(d);
             if (k === 'si') _planEnviar(vid); else if (k === 'dia') _cwCambiarCadaDia(p);
             return;
         }
         const enEach = !!($id('wct-tab-each') && $id('wct-tab-each').classList.contains('on')), enRep = !!($id('wct-tab-repeat') && $id('wct-tab-repeat').classList.contains('on'));
-        d.bloque = { tit: 'Se cargará', txt: _cwPeriodoTxt(p), chip: continuo ? 'Continuo' : enEach ? 'Cada día' : enRep ? 'Repetir' : 'Período', chipDia: !continuo };
+        const marcados = enEach ? _cwDiasMarcados() : null;
+        d.bloque = { tit: 'Se cargará', txt: _cwPeriodoTxt(p), chip: continuo ? 'Continuo' : enEach ? 'Cada día' + (marcados.length < 7 ? ' · ' + _cwDiasTxt(marcados) : '') : enRep ? 'Repetir' : 'Período', chipDia: !continuo };
         if (c.iniF && c.finF) {
-            const web = { iniF: c.iniF, iniH: c.iniH, finF: c.finF, finH: c.finH };
-            if (web.iniF === p.iniF && web.iniH === p.iniH && web.finF === p.finF && web.finH === p.finH) d.coincide = 'Coincide con el horario de la ficha en la web';
-            else d.difiere = 'No coincide con la ficha de la web: ' + _cwPeriodoTxt(web);
+            const h = _cwPerDe(c), web = h ? { iniF: h.iniF, iniH: h.iniH, finF: h.finF, finH: h.finH } : { iniF: c.iniF, iniH: c.iniH, finF: c.finF, finH: c.finH };
+            const dias = h && h.per === 'dia' ? h.dias : null, mismos = !dias || (!!marcados && marcados.join() === [...dias].sort().join());
+            if (web.iniF === p.iniF && web.iniH === p.iniH && web.finF === p.finF && web.finH === p.finH && mismos) d.coincide = 'Coincide con el horario de la ficha en la web';
+            else d.difiere = 'No coincide con la ficha de la web: ' + _cwPeriodoTxt(web) + (dias ? ', ' + _cwDiasTxt(dias) : '');
         }
     } else {
         // [v22.2] una ventana de varios días en «Continuo» también se pregunta (antes el aviso solo salía en el envío sin ventanas)
@@ -24937,6 +25034,7 @@ const _planEscuchas = () => {
         else if (b.dataset.planEdit) _planEditar(Number(b.dataset.planEdit));
         else if (b.dataset.planUndo) _planDeshacer(Number(b.dataset.planUndo));
         else if (b.dataset.planEnv) _planConfirmarEnvio(b.dataset.planEnv);
+        else if (b.dataset.planPeriodo) _planEditarPeriodo(b.dataset.planPeriodo);
         else if (b.id === 'wct-plan-wquitar') _planTomar(_planWarn.tid, true, true);
         else if (b.id === 'wct-plan-wigual') _planTomar(_planWarn.tid, true, false);
         else if (b.id === 'wct-plan-wcancel') { _planWarn = null; _planRedibujar(); }
