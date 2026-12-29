@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gestión de cierres · SGD
 // @namespace    http://tampermonkey.net/
-// @version      1.22.0
+// @version      1.23.0
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/gestion-de-cierres-sgd.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/gestion-de-cierres-sgd.user.js
 // @description  Lo que ocurre dentro del SGD para Gestión de cierres: descargar lo que llega, revisarlo y recién ahí enviarlo a Gestión, dejar el documento listo para despachar, reconocer lo que vuelve firmado o rechazado y traer el documento original cuando no está a mano. Para quien administra, incluye un diagnóstico que anota, solo en este computador, lo que ve y lo que hace.
@@ -34,7 +34,7 @@
 (function () {
 'use strict';
 
-const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.22.0';
+const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.23.0';
 const ES_SGD = /\/exedoc\//.test(location.pathname);
 const URL_SGD = 'https://sgd.mtt.cl/exedoc/pages/bandejaEntrada.seam';
 
@@ -62,6 +62,7 @@ const K_ESTADO = 'gc_estado',     // lo pendiente, por web (la de pruebas y la r
       K_FALLOS = 'gc_fallos',     // envíos que fallaron: se marcan en «Por despachar»
       K_USUARIO = 'gc_usuario',   // último usuario del SGD visto: lo pendiente de una bandeja es solo de su dueño
       K_SIN_BANDEJA = 'gc_sin_bandeja',   // lo que faltaba guardar y no estaba en la bandeja
+      K_ESPERA = 'gc_espera',             // por qué la web todavía no guarda en la carpeta
       K_PING = 'gc_ping', K_PONG = 'gc_pong';
 
 const nuevaClave = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -81,6 +82,16 @@ function guardarEstado(origen, cambios) {
     Object.keys(cambios).forEach(k => { if (cambios[k] !== undefined && cambios[k] !== null) e[k] = cambios[k]; });
     todos[origen] = e; gset(K_ESTADO, todos);
 }
+/* — la carpeta del servidor la escribe solo la web: aquí se anota lo que falta y lo que ya quedó — */
+function anotarSinBandeja(origen, id, si) { const m = gget(K_SIN_BANDEJA, {}) || {}; if (si) m[origen + '|' + id] = Date.now(); else delete m[origen + '|' + id]; gset(K_SIN_BANDEJA, m); }
+function quitarFaltante(origen, id, tipo) {
+    const e = estadoDe(origen); if (!e) return;
+    guardarEstado(origen, { porGuardar: (e.porGuardar || []).map(x => { if (x.id !== id) return x; const f = Object.assign({}, x.falta); delete f[tipo]; return Object.assign({}, x, { falta: f }); }).filter(x => Object.keys(x.falta || {}).length) });
+    anotarSinBandeja(origen, id, false);
+}
+/* mensajes que llevan un archivo para la carpeta: siguen aquí hasta que la web confirme que lo guardó */
+const paraCarpetaWeb = m => m.t === 'guardar' || (m.t === 'firmado' && !m.guardado);
+const faltaDe = m => (m.t === 'firmado' ? 'firmado' : m.tipo);
 function aLaWeb(origen, msg) {
     const l = gget(K_SALIDA, []) || [];
     l.push({ origen, msg: Object.assign({ clave: nuevaClave() }, msg), ts: Date.now() });
@@ -129,7 +140,7 @@ function iniciarWeb() {
         let m; try { m = JSON.parse(ev.detail); } catch (e) { return; }
         if (!m || !m.t) return;
         if (m.t === 'estado') {
-            guardarEstado(origen, { usuario: m.usuario, receptor: !!m.receptor, porDespachar: m.porDespachar, porFirma: m.porFirma, porUnir: m.porUnir, porGuardar: m.porGuardar, sgd: m.sgd, firmante: m.firmante, carpeta: typeof m.carpeta === 'string' ? m.carpeta : undefined, admin: !!m.admin, ts: Date.now() });
+            guardarEstado(origen, { usuario: m.usuario, receptor: !!m.receptor, porDespachar: m.porDespachar, porFirma: m.porFirma, porUnir: m.porUnir, porGuardar: m.porGuardar, sgd: m.sgd, firmante: m.firmante, admin: !!m.admin, ts: Date.now() });
             // lo que dejó de estar «Por despachar» (se volvió al documento, por ejemplo) pierde su advertencia de error
             if (Array.isArray(m.porDespachar)) {
                 const todos = gget(K_FALLOS, {}) || {}, quedan = new Set(m.porDespachar.map(x => origen + '|' + x.id));
@@ -138,7 +149,11 @@ function iniciarWeb() {
             }
             gset(K_ORIGEN, origen); entregar();
         } else if (m.t === 'recibido') {
-            gset(K_SALIDA, (gget(K_SALIDA, []) || []).filter(x => x.msg.clave !== m.clave));
+            const l = gget(K_SALIDA, []) || [], x = l.find(q => q.msg.clave === m.clave);
+            if (x && paraCarpetaWeb(x.msg)) quitarFaltante(x.origen, x.msg.id, faltaDe(x.msg));
+            gset(K_SALIDA, l.filter(q => q.msg.clave !== m.clave));
+        } else if (m.t === 'carpeta_espera') {
+            gset(K_ESPERA, { origen, motivo: m.motivo || '' });
         } else if (m.t === 'pedir_archivo') {
             emitir(mensajeArchivo(m.expediente, !!m.ver, copiasDe(String(m.expediente))));
         } else if (m.t === 'traer_original') {
@@ -592,59 +607,6 @@ function iniciarSGD() {
     const guardarArchivo = (clave, bytes) => enBD('readwrite', t => t.put(bytes, clave));
     const leerArchivo = clave => enBD('readonly', t => t.get(clave));
     const borrarArchivos = x => enBD('readwrite', t => { x.archivos.forEach((a, i) => t.delete(x.id + '|' + i)); });   // las claves van de 0 a n-1, en cualquier orden
-    /* — carpeta de red donde se guardan los firmados: se elige una vez por computador y queda en el navegador (el permiso lo vuelve a pedir una vez por sesión) — */
-    const CLAVE_CARPETA = 'carpeta-firmados', OPC_CARPETA = { mode: 'readwrite' };
-    let carp = { estado: 'cargando', nombre: '' };          // sin · permiso · ok · nosoporta
-    const hayApiCarpeta = () => typeof W.showDirectoryPicker === 'function';
-    const carpetaGuardada = () => leerArchivo(CLAVE_CARPETA).then(h => (h && h.kind === 'directory' ? h : null), () => null);
-    async function revisarCarpeta() {
-        let n = { estado: 'nosoporta', nombre: '' };
-        if (hayApiCarpeta()) {
-            const h = await carpetaGuardada();
-            if (!h) n = { estado: 'sin', nombre: '' };
-            else { let q = 'prompt'; try { q = await h.queryPermission(OPC_CARPETA); } catch (e) { /* queda sin permiso */ } n = { estado: q === 'granted' ? 'ok' : 'permiso', nombre: h.name }; }
-        }
-        if (n.estado !== carp.estado || n.nombre !== carp.nombre) { carp = n; pintar(); }
-    }
-    // el navegador solo deja elegir carpeta con un clic: este se llama directamente desde el botón
-    async function elegirCarpeta() {
-        try { const h = await W.showDirectoryPicker(OPC_CARPETA); await guardarArchivo(CLAVE_CARPETA, h); }
-        catch (e) { if (!e || e.name !== 'AbortError') aviso('No se pudo elegir la carpeta' + (e && e.message ? ': ' + e.message : '.')); }
-        await revisarCarpeta();
-    }
-    async function darPermisoCarpeta() {
-        const h = await carpetaGuardada(); if (!h) return elegirCarpeta();
-        try { if ((await h.requestPermission(OPC_CARPETA)) !== 'granted') aviso('Sin el permiso no se pueden guardar los firmados en la carpeta.'); } catch (e) { aviso('No se pudo pedir el permiso: ' + (e && e.message ? e.message : '')); }
-        await revisarCarpeta();
-    }
-    const mismaCarpeta = (a, b) => !a || !b || norm(a) === norm(b);
-    const limpioNombre = t => String(t || '').replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
-    /* escribe el PDF firmado en <carpeta>\<año>\Oficios y REX\ con el mismo nombre que le pone la web.
-       Devuelve { ok, archivo } o { ok: false, motivo }: sin · permiso · otra · anio · error · nosoporta */
-    async function guardarFirmado(origen, sol, base64) {
-        // si algo falla o se demora (la carpeta de red puede no responder), se sigue sin guardar y la web lo guarda
-        let t; const limite = new Promise(r => { t = setTimeout(() => r({ ok: false, motivo: 'error', detalle: 'la carpeta no respondió' }), 40000); });
-        try { return await Promise.race([guardarFirmado1(origen, sol, base64), limite]); }
-        catch (e) { return { ok: false, motivo: 'error', detalle: e && e.message }; }
-        finally { clearTimeout(t); }
-    }
-    async function guardarFirmado1(origen, sol, base64) {
-        if (!hayApiCarpeta()) return { ok: false, motivo: 'nosoporta' };
-        const h = await carpetaGuardada(); if (!h) return { ok: false, motivo: 'sin' };
-        const web = (estadoDe(origen) || {}).carpeta;
-        if (!mismaCarpeta(h.name, web)) return { ok: false, motivo: 'otra' };
-        let q = 'prompt'; try { q = await h.queryPermission(OPC_CARPETA); } catch (e) { /* sin permiso */ }
-        if (q !== 'granted') return { ok: false, motivo: 'permiso' };
-        const anio = String(sol.anio || anioExp(sol.exp)); if (!/^\d{4}$/.test(anio)) return { ok: false, motivo: 'anio' };
-        const archivo = 'ID' + sol.num + ' E' + numExp(sol.expediente) + ' ' + limpioNombre(sol.nombre) + '.pdf', bytes = deBase64(base64);
-        try {
-            const d1 = await h.getDirectoryHandle(anio, { create: true }), d2 = await d1.getDirectoryHandle('Oficios y REX', { create: true });
-            const f = await d2.getFileHandle(archivo, { create: true }), w = await f.createWritable();
-            await w.write(bytes); await w.close();
-            if ((await f.getFile()).size !== bytes.length) return { ok: false, motivo: 'error' };
-            return { ok: true, archivo };
-        } catch (e) { return { ok: false, motivo: 'error', detalle: e && e.message }; }
-    }
     // lo descargado con una versión anterior no traía la clave ni las marcas de lectura
     const leerCola = () => (gget(K_COLA, []) || []).map(x => { (x.archivos || []).forEach((a, i) => { if (a.k === undefined) a.k = i; if (a.leer === undefined) a.leer = i === x.principal; }); return x; });
     // los que se unen en un solo PDF: los marcados que son PDF o imagen (un Word va aparte)
@@ -971,10 +933,9 @@ function iniciarSGD() {
             if (!u.ver) alto('La fila firmada no tiene «Ver archivo».');
             const pdf = await pedirPdf(u.ver);
             anotarCaso('firmado', sol.expediente, 'dentro', Object.assign({ Archivo: pdf.nombre }, visto), 'Lo trajo como firmado N° ' + u.interno + ' (ID ' + sol.num + ')');
-            const g = await guardarFirmado(origen, sol, pdf.base64);
-            if (!aLaWeb(origen, { t: 'firmado', id: sol.id, num: u.interno, fecha: u.fecha || hoyISO(), base64: pdf.base64, guardado: g.ok, archivo: g.ok ? g.archivo : '' })) alto('No se pudo guardar el documento firmado en Tampermonkey.');
+            if (!aLaWeb(origen, { t: 'firmado', id: sol.id, sol: sol.num, num: u.interno, fecha: u.fecha || hoyISO(), base64: pdf.base64, guardado: false })) alto('No se pudo guardar el documento firmado en Tampermonkey.');
             quitarPendiente(origen, 'porFirma', sol.id);
-            return { r: 'firmado', guardado: g.ok, motivo: g.motivo || '', t: g.ok ? 'El ID ' + sol.num + ' está firmado: N° ' + u.interno + '. Quedó guardado en la carpeta y la web lo registra.' : 'El ID ' + sol.num + ' está firmado: N° ' + u.interno + '. ' + (g.motivo === 'permiso' ? 'Falta el permiso de la carpeta: dalo en el panel.' : g.motivo === 'otra' ? 'La carpeta elegida no es la de la web: elígela de nuevo en el panel.' : g.motivo === 'sin' ? 'Aún no eliges la carpeta en el panel.' : 'Abre la web para que lo guarde.') };
+            return { r: 'firmado', t: 'El ID ' + sol.num + ' está firmado: N° ' + u.interno + '. La web lo registra y lo guarda en la carpeta.' };
         }
         return { r: 'no', t: 'El ID ' + sol.num + ' todavía no está firmado (la última fila dice ' + (u.estado || 'sin estado') + ').' };
     }
@@ -995,7 +956,7 @@ function iniciarSGD() {
                 const e = await esperar(expedienteDePagina, 30000); if (!e || !mismoExp(e, expDe(sol))) alto('El expediente abierto no es ' + sol.exp + '.');
                 paso(p, 'Revisando el documento');
                 const r = await mirarFirma(p.origen, sol); vigente(p);
-                if (r.r === 'firmado') anotarRes(p, sol, r.guardado ? 'guardados' : 'sinGuardar', r.motivo);
+                if (r.r === 'firmado') anotarRes(p, sol, 'enviados');
                 else if (r.r === 'rechazado') anotarRes(p, sol, 'rechazados');
                 else anotarRes(p, sol, 'pendientes', r.t);
             } catch (err) {
@@ -1005,7 +966,7 @@ function iniciarSGD() {
             }
         }
         const r = p.res, n = p.cola.length, plural_ = (k, u, v) => (r[k] || []).length ? (r[k].length === 1 ? '1 ' + u : r[k].length + ' ' + v) : '';
-        const partes = [plural_('guardados', 'firmado guardado en la carpeta', 'firmados guardados en la carpeta'), plural_('sinGuardar', 'firmado sin guardar', 'firmados sin guardar'), plural_('rechazados', 'rechazado', 'rechazados'), plural_('pendientes', 'todavía no vuelve', 'todavía no vuelven'), plural_('errores', 'no se pudo revisar', 'no se pudieron revisar')].filter(Boolean);
+        const partes = [plural_('enviados', 'firmado enviado a la web', 'firmados enviados a la web'), plural_('rechazados', 'rechazado', 'rechazados'), plural_('pendientes', 'todavía no vuelve', 'todavía no vuelven'), plural_('errores', 'no se pudo revisar', 'no se pudieron revisar')].filter(Boolean);
         return volver(p, 'listo', 'Revisados ' + n + ' expedientes: ' + (partes.join(', ') || 'ninguno') + '.');
     }
     async function correrFirmado(p) {
@@ -1594,13 +1555,9 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         }
         const pills = l => '<div class="ids">' + l.map(x => '<span class="pi" data-tip="' + esc(x.exp || 'sin expediente') + '">ID ' + esc(x.num) + '</span>').join('') + '</div>';
         const grupoR = (k, t) => (r[k] || []).length ? '<div class="gr">' + t + '</div>' + pills(r[k]) : '';
-        const sin = r.sinGuardar || [], porPermiso = sin.some(x => x.nota === 'permiso' || x.nota === 'sin' || x.nota === 'otra');
-        const tituloSin = sin.length ? plural(sin.length, 'firmado', 'firmados') + ', sin guardar: ' + (sin.some(x => x.nota === 'permiso') ? 'falta el permiso de la carpeta' : sin.some(x => x.nota === 'otra') ? 'la carpeta elegida no es la de la web' : sin.some(x => x.nota === 'sin') ? 'aún no eliges la carpeta' : 'abre la web para que los guarde') : '';
-        const accion = porPermiso ? (sin.some(x => x.nota === 'permiso') ? bt('carpeta-permiso', 'Dar permiso a la carpeta', 'p sm') : bt('carpeta-elegir', 'Elegir la carpeta', 'p sm')) : '';
-        const clase = sin.length || (r.errores || []).length ? 'plan aviso' : 'plan listo';
+        const clase = (r.errores || []).length ? 'plan aviso' : 'plan listo';
         return '<div class="' + clase + '"><b>Revisados ' + total + ' expedientes</b>' +
-            grupoR('guardados', plural((r.guardados || []).length, 'firmado, guardado en la carpeta', 'firmados, guardados en la carpeta')) +
-            (sin.length ? '<div class="gr">' + tituloSin + '</div>' + pills(sin) + (accion ? '<div class="acc">' + accion + '</div>' : '') : '') +
+            grupoR('enviados', plural((r.enviados || []).length, 'firmado, enviado a la web', 'firmados, enviados a la web')) +
             grupoR('rechazados', plural((r.rechazados || []).length, 'rechazado', 'rechazados')) +
             grupoR('pendientes', plural((r.pendientes || []).length, 'todavía no vuelve', 'todavía no vuelven')) +
             grupoR('errores', plural((r.errores || []).length, 'no se pudo revisar', 'no se pudieron revisar')) +
@@ -1648,7 +1605,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
     function pestanas(e) {
         const l = [], cola = miCola();
         const faltan = sinDescargar().length;
-        if ((e && e.receptor) || cola.length || faltan) l.push(['llegadas', 'Llegadas', (e && e.receptor ? pendientes().length : 0) + porRevisarCola().length + faltan]);
+        if ((e && e.receptor) || cola.length || faltan || porGuardarEnWeb().some(m => faltaDe(m) === 'recibido')) l.push(['llegadas', 'Llegadas', (e && e.receptor ? pendientes().length : 0) + porRevisarCola().length + faltan]);
         if (e) l.push(['despacho', 'Despacho', (e.porDespachar || []).length + (e.porUnir || []).length], ['firma', 'Firma', (e.porFirma || []).length + faltantes('firmado').length]);
         return l;
     }
@@ -1675,30 +1632,19 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
     const quitadosHTML = () => '<p class="nota arriba">Se guardan 7 días y después se borran solos.</p>' + quitados().map(x => filaCola(x, bt('devolver', 'Devolver', 'sm', x.id))).join('');
     /* — lo que está en Gestión y no llegó a la carpeta del servidor (subido fuera de la oficina) — */
     const extDe = n => (/\.([a-z0-9]{2,5})$/i.exec(n || '') || ['', ''])[1].toLowerCase();
-    const enSalida = (origen, id, tipo) => (gget(K_SALIDA, []) || []).some(x => x.origen === origen && x.msg.t === 'guardado' && x.msg.id === id && x.msg.tipo === tipo);
-    function faltantes(tipo) { const { origen, e } = origenActual(); return ((e || {}).porGuardar || []).filter(s => s.falta && s.falta[tipo] && !enSalida(origen, s.id, tipo)); }
+    const porGuardarEnWeb = () => { const { origen } = origenActual(); return (gget(K_SALIDA, []) || []).filter(x => x.origen === origen && paraCarpetaWeb(x.msg)).map(x => x.msg); };
+    function faltantes(tipo) { const { e } = origenActual(), van = porGuardarEnWeb(); return ((e || {}).porGuardar || []).filter(s => s.falta && s.falta[tipo] && !van.some(m => m.id === s.id && faltaDe(m) === tipo)); }
     function sinDescargar() { const c = {}; porRevisarCola().forEach(x => { if (x.guardar) c[x.guardar.id] = 1; }); return faltantes('recibido').filter(s => !c[s.id]); }
-    function anotarSinBandeja(origen, id, si) { const m = gget(K_SIN_BANDEJA, {}) || {}; if (si) m[origen + '|' + id] = Date.now(); else delete m[origen + '|' + id]; gset(K_SIN_BANDEJA, m); }
+
     const sinBandeja = (origen, id) => !!(gget(K_SIN_BANDEJA, {}) || {})[origen + '|' + id];
-    function quitarFaltante(origen, id, tipo) {
-        const e = estadoDe(origen); if (!e) return;
-        guardarEstado(origen, { porGuardar: (e.porGuardar || []).map(x => { if (x.id !== id) return x; const f = Object.assign({}, x.falta); delete f[tipo]; return Object.assign({}, x, { falta: f }); }).filter(x => Object.keys(x.falta || {}).length) });
-        anotarSinBandeja(origen, id, false);
-    }
     const pillFalta = (texto, mal, ayuda) => '<span class="tag falta' + (mal ? ' mal' : '') + '" data-tip="' + esc(ayuda) + '">' + texto + '</span>';
     const PILL_CARPETA = pillFalta('falta carpeta', false, 'Falta descargar para crear la carpeta en el servidor');
-    /* qué le falta a la carpeta para poder escribir en ella (null = lista) */
-    function trabaCarpeta(origen) {
-        const web = (estadoDe(origen) || {}).carpeta;
-        if (carp.estado === 'ok' && mismaCarpeta(carp.nombre, web)) return null;
-        if (carp.estado === 'nosoporta') return { t: 'Este navegador no deja guardar en carpetas: adjúntalo en la web.' };
-        if (carp.estado === 'permiso') return { t: 'Falta el permiso de la carpeta.', a: 'permiso', b: 'Dar permiso a la carpeta' };
-        if (carp.estado === 'sin' || carp.estado === 'ok') return web ? { t: 'Elige la carpeta «' + web + '», la misma de la web.', a: 'elegir', b: 'Elegir la carpeta' } : { t: 'Enlaza antes la carpeta en la web (Mi cuenta).' };
-        return null;
-    }
-    function avisoCarpeta(origen) {
-        const t = trabaCarpeta(origen);
-        return t ? '<div class="plan espera">' + esc(t.t) + (t.a ? '<div class="acc">' + bt('carpeta-' + t.a, t.b, 'p sm') + '</div>' : '') + '</div>' : '';
+    const MOTIVO_WEB = { '': 'La web lo guarda en la carpeta: tenla abierta.', permiso: 'La web espera el permiso de la carpeta: ábrela y pulsa «Dar permiso y guardar».', sin: 'En la web falta enlazar la carpeta: ábrela y pulsa «Enlazar y guardar».', error: 'La web no pudo escribir en la carpeta: revisa que estés en la red de la oficina.' };
+    function esperandoHTML(tipo) {
+        const l = porGuardarEnWeb().filter(m => faltaDe(m) === tipo); if (!l.length) return '';
+        const e = gget(K_ESPERA, null), motivo = e && e.origen === origenActual().origen ? e.motivo : '';
+        return (motivo ? '<div class="plan espera">' + esc(MOTIVO_WEB[motivo]) + '</div>' : '<p class="nota">' + esc(MOTIVO_WEB['']) + '</p>') + '<div class="grupo"><span>Esperando a la web · ' + l.length + '</span></div>' +
+            l.map(m => '<div class="ex"><div class="q"><b>ID ' + esc(m.sol || '') + '</b><small>' + (tipo === 'firmado' ? 'Documento firmado' : 'Documento recibido') + '</small></div><span class="tag">por guardar</span></div>').join('');
     }
     function faltaLlegadas(l, principal) {
         const { origen } = origenActual(), conExp = l.filter(s => numExp(s.expediente || s.exp));
@@ -1715,27 +1661,6 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
             guardar: { id: s.id, num: s.num, anio: s.falta.recibido.anio, archivos: s.falta.recibido.archivos } })) });
     }
     function sacarDeCola(x) { borrarArchivos(x).catch(() => {}); guardarCola(leerCola().filter(q => q.id !== x.id)); pintar(); }
-    /* escribe en <carpeta>\<año>\<sub>\ y comprueba el tamaño de lo escrito. Devuelve { ok } o { ok: false, motivo } */
-    async function escribirEnCarpeta(origen, anio, sub, archivos) {
-        let t; const limite = new Promise(r => { t = setTimeout(() => r({ ok: false, motivo: 'la carpeta no respondió' }), 40000); });
-        const escribir = async () => {
-            const h = hayApiCarpeta() ? await carpetaGuardada() : null;
-            if (!h || !mismaCarpeta(h.name, (estadoDe(origen) || {}).carpeta)) return { ok: false, motivo: 'la carpeta elegida no es la de la web' };
-            let q = 'prompt'; try { q = await h.queryPermission(OPC_CARPETA); } catch (e) { /* sin permiso */ }
-            if (q !== 'granted') return { ok: false, motivo: 'falta el permiso de la carpeta' };
-            if (!/^\d{4}$/.test(String(anio))) return { ok: false, motivo: 'no se conoce el año' };
-            const d = await (await h.getDirectoryHandle(String(anio), { create: true })).getDirectoryHandle(sub, { create: true });
-            for (const a of archivos) {
-                const f = await d.getFileHandle(a.nombre, { create: true }), w = await f.createWritable();
-                await w.write(a.bytes); await w.close();
-                if ((await f.getFile()).size !== a.bytes.byteLength) return { ok: false, motivo: 'lo escrito no quedó completo' };
-            }
-            return { ok: true };
-        };
-        try { return await Promise.race([escribir(), limite]); }
-        catch (e) { return { ok: false, motivo: (e && e.message) || 'no se pudo escribir' }; }
-        finally { clearTimeout(t); }
-    }
     async function guardarRevisado(x) {
         const van = x.archivos.filter(a => a.va), g = x.guardar;
         if (!van.length || rv.ocupado) return;
@@ -1752,13 +1677,10 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
             if (unen.length > 1 || (unen.length === 1 && unen[0].a.tipo !== 'pdf' && extDe(g.archivos[0]) === 'pdf')) salida.push({ bytes: await unirPdf(unen), ext: 'pdf' });
             else if (unen.length) salida.push({ bytes: unen[0].bytes, ext: unen[0].a.tipo });
             aparte.forEach(z => salida.push({ bytes: z.bytes, ext: extDe(z.a.nombre) || 'bin' }));
-            const archivos = salida.map((z, i) => ({ nombre: 'ID' + g.num + (i ? ' anexo ' + (i + 1) : '') + '.' + z.ext, bytes: z.bytes }));
+            const archivos = salida.map((z, i) => ({ nombre: 'ID' + g.num + (i ? ' anexo ' + (i + 1) : '') + '.' + z.ext, base64: aBase64(z.bytes) }));
             // puede que otra pestaña ya lo haya guardado mientras se unía
             if (!leerCola().some(q => q.id === x.id && q.estado === 'revisar')) return pintarRevision();
-            const r = await escribirEnCarpeta(x.origen, g.anio, 'ID', archivos);
-            if (!r.ok) return aviso('No se guardó: ' + r.motivo + '.');
-            if (!aLaWeb(x.origen, { t: 'guardado', id: g.id, tipo: 'recibido', archivos: g.archivos, principal: archivos[0].nombre })) return aviso('Quedó en la carpeta, pero no se pudo avisar a la web.');
-            quitarFaltante(x.origen, g.id, 'recibido');
+            if (!aLaWeb(x.origen, { t: 'guardar', id: g.id, sol: g.num, tipo: 'recibido', anio: g.anio, archivos, listo: g.archivos, principal: archivos[0].nombre })) return aviso('No se pudo dejar el documento para la web.');
             evento('revision', { expediente: x.exp, decision: 'guardado', marcados: van.map(a => a.nombre) });
             if (rv) rv.vistos.add(x.id);
             cambiarEnCola(x.id, { estado: 'guardado' }); borrarArchivos(x).catch(() => {});
@@ -1782,17 +1704,14 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         if (!num || !firmados.length) return volver(p, 'aviso', 'No encontré en ' + s.exp + ' el documento firmado N° ' + (s.docNum || '(sin número)') + ': adjúntalo en la web.');
         paso(p, 'Guardando el documento firmado');
         const pdf = await pedirPdf(firmados[firmados.length - 1].ver); vigente(p);
-        const r = await escribirEnCarpeta(p.origen, falta.anio, 'Oficios y REX', [{ nombre: falta.archivos[0], bytes: deBase64(pdf.base64) }]);
-        if (!r.ok) return volver(p, 'aviso', 'ID ' + s.num + ' no se guardó: ' + r.motivo + '.');
-        if (!aLaWeb(p.origen, { t: 'guardado', id: s.id, tipo: 'firmado', archivos: falta.archivos })) alto('Quedó en la carpeta, pero no se pudo avisar a la web.');
-        quitarFaltante(p.origen, s.id, 'firmado');
-        return volver(p, 'listo', 'El firmado del ID ' + s.num + ' quedó guardado en la carpeta.');
+        if (!aLaWeb(p.origen, { t: 'guardar', id: s.id, sol: s.num, tipo: 'firmado', anio: falta.anio, archivos: [{ nombre: falta.archivos[0], base64: pdf.base64 }], listo: falta.archivos })) alto('No se pudo dejar el documento para la web.');
+        return volver(p, 'listo', 'El firmado del ID ' + s.num + ' se envió a la web: lo guarda en la carpeta.');
     }
     function faltaFirma() {
-        const l = faltantes('firmado'), { origen } = origenActual(), p = leerPlan(), ocupado = !!(p && p.fase !== 'fin' && p.estado !== 'error');
-        if (!l.length) return '';
-        return avisoCarpeta(origen) + '<div class="grupo"><span>Falta crear la carpeta · ' + l.length + '</span></div>' + l.map(s => '<div class="ex"><div class="q"><b>ID ' + esc(s.num) + '</b> ' + pillFalta('falta carpeta', false, 'Falta guardar el firmado en el servidor') + '<small>' + esc(s.exp + ' · ' + s.nombre) + '</small></div>' +
-            '<button type="button" class="btn p sm" data-a="guardar-firmado" data-id="' + s.id + '"' + (ocupado || trabaCarpeta(origen) ? ' disabled' : '') + '>Guardar en carpeta</button></div>').join('');
+        const l = faltantes('firmado'), p = leerPlan(), ocupado = !!(p && p.fase !== 'fin' && p.estado !== 'error');
+        if (!l.length) return esperandoHTML('firmado');
+        return esperandoHTML('firmado') + '<div class="grupo"><span>Falta crear la carpeta · ' + l.length + '</span></div>' + l.map(s => '<div class="ex"><div class="q"><b>ID ' + esc(s.num) + '</b> ' + pillFalta('falta carpeta', false, 'Falta guardar el firmado en el servidor') + '<small>' + esc(s.exp + ' · ' + s.nombre) + '</small></div>' +
+            '<button type="button" class="btn p sm" data-a="guardar-firmado" data-id="' + s.id + '"' + (ocupado ? ' disabled' : '') + '>Guardar en carpeta</button></div>').join('');
     }
     function llegadasLista(e) {
         const todas = porRevisarCola(), cola = todas.filter(x => !x.guardar), paraCarpeta = todas.filter(x => x.guardar), faltan = sinDescargar();
@@ -1808,12 +1727,11 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
                     '<p class="nota">' + (grupos ? 'Pulsa otro nombre para sumarlo, o el mismo para volver a todos.' : 'Al descargarlos quedan como leídos en el SGD. Todavía no se envían.') + '</p>';
             } else {
                 h += mas;
-                if (!todas.length && !faltan.length) h += '<div class="nada">' + (nv && nv.revU === yoSgd() ? 'No hay expedientes sin leer de tus remitentes.' : 'Abre la bandeja de entrada y se revisa sola.') + '</div>';
+                if (!todas.length && !faltan.length && !porGuardarEnWeb().some(m => faltaDe(m) === 'recibido')) h += '<div class="nada">' + (nv && nv.revU === yoSgd() ? 'No hay expedientes sin leer de tus remitentes.' : 'Abre la bandeja de entrada y se revisa sola.') + '</div>';
             }
         }
         if (cola.length) h += '<div class="grupo"><span>Descargados, sin enviar · ' + cola.length + '</span></div>' + cola.map(x => filaCola(x, bt('quitar', ic('x', 12) + ' Quitar', 'sm', x.id))).join('');
-        const { origen } = origenActual();
-        if (paraCarpeta.length || faltan.length) h += avisoCarpeta(origen);
+        h += esperandoHTML('recibido');
         if (paraCarpeta.length) h += '<div class="grupo"><span>Descargados, sin guardar · ' + paraCarpeta.length + '</span></div>' + paraCarpeta.map(x => filaCola(x, bt('quitar', ic('x', 12) + ' Quitar', 'sm', x.id))).join('');
         if (faltan.length) h += faltaLlegadas(faltan, !(e && e.receptor && pendientes().length) && !todas.length);
         return h;
@@ -1839,21 +1757,10 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         };
         return h + '<div class="grupo"><span>Por despachar</span></div>' + (desp.length ? desp.map(porDesp).join('') : '<div class="nada">Nada por despachar.</div>');
     }
-    /* qué falta para que la extensión guarde los firmados directo en la carpeta de red */
-    function carpetaHTML(e) {
-        if (carp.estado === 'cargando') return '';
-        const web = e.carpeta, otra = carp.nombre && !mismaCarpeta(carp.nombre, web);
-        if (carp.estado === 'nosoporta') return '<p class="nota">Este navegador no deja guardar en carpetas desde la extensión: la web guarda los firmados.</p>';
-        if (!web && carp.estado === 'sin') return '<p class="nota">Para que la extensión guarde los firmados, enlaza antes la carpeta en la web (Mi cuenta).</p>';
-        if (otra) return '<div class="plan espera"><b>La carpeta elegida no es la de la web</b>Aquí tienes «' + esc(carp.nombre) + '» y en la web está «' + esc(web) + '». Elige «' + esc(web) + '» para guardar los firmados.<div class="acc">' + bt('carpeta-elegir', 'Elegir la carpeta', 'p sm') + '</div></div>';
-        if (carp.estado === 'sin') return '<div class="plan espera"><b>Elige la carpeta de los firmados</b>Elige la carpeta «' + esc(web) + '», la misma de la web. Se hace una sola vez en este computador.<div class="acc">' + bt('carpeta-elegir', 'Elegir la carpeta', 'p sm') + '</div></div>';
-        if (carp.estado === 'permiso') return '<div class="plan espera"><b>Falta el permiso de la carpeta</b>El navegador lo pide una vez cada vez que lo abres.<div class="acc">' + bt('carpeta-permiso', 'Dar permiso a la carpeta', 'p sm') + '</div></div>';
-        return '<p class="nota ok">Los firmados se guardan en la carpeta «' + esc(carp.nombre) + '».</p>';
-    }
     function firmaHTML(e) {
         const firma = e.porFirma || [], leido = lecturas(), enBandejaAhora = pagina() === 'bandeja' ? filas().map(tr => txt(celdaExp(tr) || '')) : [], p = leerPlan();
         const ocupado = !!(p && p.fase !== 'fin' && p.estado !== 'error');
-        return carpetaHTML(e) + '<div class="encab"><span>Esperando firma: ' + firma.length + '</span>' + (firma.length ? '<button type="button" class="btn p sm" data-a="firmados-todos"' + (ocupado ? ' disabled' : '') + '>' + ic('lupa', 13) + ' Buscar todos</button>' : '') + '</div>' +
+        return '<div class="encab"><span>Esperando firma: ' + firma.length + '</span>' + (firma.length ? '<button type="button" class="btn p sm" data-a="firmados-todos"' + (ocupado ? ' disabled' : '') + '>' + ic('lupa', 13) + ' Buscar todos</button>' : '') + '</div>' +
             (firma.length ? firma.map(s => filaID(s, bt('firmado', 'Buscar el firmado', 'borde sm', s.id), leido[s.id] || (enBandejaAhora.some(t => mismoExp(t, expDe(s))) ? 'volvió' : ''))).join('') : '<div class="nada">Nada esperando firma.</div>') + faltaFirma();
     }
     function descargar(origen, lista, abrirAl) {
@@ -2061,13 +1968,13 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
     function estadoCarpeta(x) {
         if (x.estado === 'enviado') return ['ok', ic('ok', 12) + 'Enviado'];
         if (x.estado === 'anotado') return ['ok', ic('ok', 12) + 'Anotado'];
-        if (x.estado === 'guardado') return ['ok', ic('ok', 12) + 'Guardado'];
+        if (x.estado === 'guardado') return ['ok', ic('ok', 12) + 'Enviado a la web'];
         if (x.guardar && x.estado === 'revisar' && !x.problema) return ['', 'ID ' + x.guardar.num];
         if (x.estado === 'no') return ['mal', 'No se envió'];
         if (x.problema) return ['mal', CORTO_MOTIVO[x.problema] || 'Con problema'];
         return ['', plural(x.archivos.length, 'archivo', 'archivos')];
     }
-    const yaDecidido = x => (x.estado === 'guardado' ? 'Quedó guardado en la carpeta.' : x.estado === 'enviado' ? 'Ya se envió a Gestión.' : x.estado === 'anotado' ? 'Quedó anotado en Gestión, sin documento.' : 'Decidiste no enviarlo.');
+    const yaDecidido = x => (x.estado === 'guardado' ? 'La web lo guarda en la carpeta.' : x.estado === 'enviado' ? 'Ya se envió a Gestión.' : x.estado === 'anotado' ? 'Quedó anotado en Gestión, sin documento.' : 'Decidiste no enviarlo.');
     function abrirRevision(id) {
         const l = enRevision(); if (!l.length || !sombra) return;
         const x = l.find(q => q.id === id) || l.find(q => q.estado === 'revisar') || l[0];
@@ -2129,11 +2036,11 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         pintarVisor(x);
     }
     function pieGuardar(x) {
-        const van = x.archivos.filter(a => a.va), u = van.filter(unible).length, aparte = van.length - (u || 1), traba = trabaCarpeta(x.origen), donde = ' en la carpeta ' + x.guardar.anio + '\\ID';
+        const van = x.archivos.filter(a => a.va), u = van.filter(unible).length, aparte = van.length - (u || 1), donde = ' en la carpeta ' + x.guardar.anio + '\\ID';
         const texto = !van.length ? (x.problema ? esc(x.texto) + ' Adjúntalo en la web.' : 'Marca al menos un archivo.')
             : (u > 1 ? 'Se unen en <b>un solo PDF</b>: ID' + esc(x.guardar.num) + '.pdf,' : 'Queda como <b>ID' + esc(x.guardar.num) + '.' + esc(u ? van.filter(unible)[0].tipo : extDe(van[0].nombre)) + '</b>,') + donde + (aparte > 0 ? ' (' + plural(aparte, 'archivo va', 'archivos van') + ' como anexo)' : '') + '.';
-        return '<span class="van">' + texto + (traba ? ' <b class="falta">' + esc(traba.t) + '</b>' : '') + '</span>' + bt('rv-luego', 'Dejar para después', 'sm') +
-            (traba && traba.a ? bt('rv-' + traba.a, traba.b, 'p') : '<button type="button" class="btn p" data-a="rv-guardar"' + (van.length && !traba ? '' : ' disabled') + '>' + ic('subir') + ' Guardar en carpeta y seguir</button>');
+        return '<span class="van">' + texto + '</span>' + bt('rv-luego', 'Dejar para después', 'sm') +
+            '<button type="button" class="btn p" data-a="rv-guardar"' + (van.length ? '' : ' disabled') + '>' + ic('subir') + ' Guardar en carpeta y seguir</button>';
     }
     // la vista previa solo se rehace si cambia el archivo: así el PDF no se recarga con cada marca
     function pintarVisor(x) {
@@ -2337,8 +2244,6 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         }
         if (a === 'rv-enviar') return void enviarRevisado(x);
         if (a === 'rv-guardar') return void guardarRevisado(x);
-        if (a === 'rv-elegir') return void elegirCarpeta().then(pintarRevision);
-        if (a === 'rv-permiso') return void darPermisoCarpeta().then(pintarRevision);
         if (a === 'rv-no') return preguntarNoEnviar(x);
         if (a === 'rv-anotar') { if (!aLaWeb(x.origen, { t: 'llegadas', filas: [filaPara(x, [])] })) return aviso('No se pudo dejar el envío para la web.'); return resolver(x, 'anotado'); }
         if (a === 'rv-denuevo') { cerrarRevision(); descargar(x.origen, [{ k: x.exp + '|m' + nuevaClave(), exp: x.exp, num: x.num, manual: true, remitente: x.remitente, ingreso: x.ingreso, fecha: x.fecha, otras: [] }], true); }
@@ -2557,8 +2462,6 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         else if (a === 'firmado') { const s = de('porFirma'); if (s) empezar({ tipo: 'firmado', origen, sol: s, fase: 'buscar' }); }
         else if (a === 'guardar-firmado') { const s = faltantes('firmado').find(x => x.id === id); if (s) empezar({ tipo: 'guardar', origen, sol: s, fase: 'buscar' }); }
         else if (a === 'firmados-todos') { const l = (e || {}).porFirma || []; if (l.length) empezar({ tipo: 'firmado', modo: 'todos', origen, cola: l.map(x => ({ id: x.id, num: x.num, anio: x.anio, expediente: x.expediente, exp: x.exp, nombre: x.nombre, doc: x.doc })), i: 0, res: {}, fase: 'buscar' }); }
-        else if (a === 'carpeta-elegir') elegirCarpeta();
-        else if (a === 'carpeta-permiso') darPermisoCarpeta();
         else if (a === 'despachar') { const s = de('porDespachar'); if (s) pedirPdfAdjunto(origen, s); }
         else if (a === 'ficha-fallo') { GM_openInTab((origen || 'https://cierres-waze.vercel.app') + '/#/gc-solicitud/' + id, { active: true, insert: true }); }
         else if (a === 'unidos') { aLaWeb(origen, { t: 'unidos', id }); quitarPendiente(origen, 'porUnir', id); aviso('Anotado. La web lo registra.'); }
@@ -2627,7 +2530,6 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         if (p && p.estado === 'corriendo') abierto = true;
         if (p && p.fase === 'despachar' && p.estado === 'espera' && pagina() === 'ver') esperar(botonDespachar, 10000).then(b => { if (b) marcar(b); });
         pintar();
-        revisarCarpeta();
         correr();
         atenderPedido();
         mirarAlPasar();
@@ -2639,6 +2541,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
     escuchar(K_PEDIDO, v => { if (v && !v.tomado) setTimeout(atenderPedido, document.visibilityState === 'visible' ? 0 : 500); });
     escuchar(K_FOCO, v => { if (!v || v.tomado) return; const p = leerPlan(); setTimeout(() => atenderFoco(v.n), p && p.pest === PEST ? 0 : 500); });
     escuchar(K_ESTADO, () => { revisarBandeja(); pintar(); });
+    escuchar(K_ESPERA, () => pintar());
     escuchar(K_SALIDA, () => pintar());                 // lo pendiente de guardar en la web (remitentes) aparece o se va
     escuchar(K_NUEVOS, () => pintar()); escuchar(K_VOLVIO, () => pintar()); escuchar(K_DIAG, () => pintar());
     escuchar(K_PLAN, (v, antes, remoto) => { if (remoto) pintar(); });
