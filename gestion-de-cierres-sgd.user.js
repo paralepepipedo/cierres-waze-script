@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gestión de cierres · SGD
 // @namespace    http://tampermonkey.net/
-// @version      1.23.0
+// @version      1.24.0
 // @updateURL    https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/gestion-de-cierres-sgd.user.js
 // @downloadURL  https://raw.githubusercontent.com/paralepepipedo/cierres-waze-script/main/gestion-de-cierres-sgd.user.js
 // @description  Lo que ocurre dentro del SGD para Gestión de cierres: descargar lo que llega, revisarlo y recién ahí enviarlo a Gestión, dejar el documento listo para despachar, reconocer lo que vuelve firmado o rechazado y traer el documento original cuando no está a mano. Para quien administra, incluye un diagnóstico que anota, solo en este computador, lo que ve y lo que hace.
@@ -34,7 +34,7 @@
 (function () {
 'use strict';
 
-const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.23.0';
+const VERSION = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '1.24.0';
 const ES_SGD = /\/exedoc\//.test(location.pathname);
 const URL_SGD = 'https://sgd.mtt.cl/exedoc/pages/bandejaEntrada.seam';
 
@@ -148,6 +148,9 @@ function iniciarWeb() {
                 if (sobran.length) { sobran.forEach(k => delete todos[k]); gset(K_FALLOS, todos); }
             }
             gset(K_ORIGEN, origen); entregar();
+        } else if (m.t === 'por_leer') {          // cuántos expedientes esperan en la web por leer y asignar
+            guardarEstado(origen, { porLeer: Number(m.n) || 0 });
+            if (!gget(K_ORIGEN, '')) gset(K_ORIGEN, origen);
         } else if (m.t === 'recibido') {
             const l = gget(K_SALIDA, []) || [], x = l.find(q => q.msg.clave === m.clave);
             if (x && paraCarpetaWeb(x.msg)) quitarFaltante(x.origen, x.msg.id, faltaDe(x.msg));
@@ -1516,6 +1519,8 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
 .pf.dos > :only-child { margin-left: auto; }
 .pf.dos { flex: none; gap: 5px; padding-left: 8px; padding-right: 8px; }
 .pf.dos .btn.sm { padding-left: 8px; padding-right: 8px; gap: 5px; }
+.pf.dos { flex-wrap: wrap; } .pf.dos > :last-child { margin-left: auto; }   /* si no caben, el de la web pasa abajo */
+.porg { display: inline-block; margin-left: 3px; background: #fff; color: #0f7d6e; border-radius: 10px; padding: 0 7px; font-weight: 800; white-space: nowrap; }
 .cuenta.gris { background: #2b3445; display: inline-block; text-align: center; }
 .btn.activo { background: #2b3445; color: #fff; } .btn.activo .cuenta.gris { background: #c2185b; }
 `;
@@ -2393,6 +2398,11 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         const n = activa(pestanas(e)) === 'llegadas' ? quitados().length : 0;
         return n ? bt(verQuitados ? 'q-volver' : 'q-abrir', ic('volver', 13) + ' Quitados <span class="cuenta gris">' + n + '</span>', 'sm' + (verQuitados ? ' activo' : '')) : '';
     }
+    /* con expedientes esperando en la web, el botón lo dice y lleva a «Llegadas desde SGD» */
+    function botonWeb(e) {
+        const n = e && e.receptor ? e.porLeer || 0 : 0;
+        return n ? bt('gestionar', ic('web') + ' Ir a la web <span class="porg">' + n + ' por gestionar</span>', 'p sm') : bt('conf', ic('web') + ' Abrir en la web', 'sm');
+    }
     function pintar() {
         if (!sombra) return;
         if (diag && !soyAdmin()) diag = null;
@@ -2410,7 +2420,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         const lista = panel.querySelector('.lista'), arriba = [lista && lista.scrollTop, (panel.querySelector('.pb') || {}).scrollTop];
         panel.innerHTML = '<div class="ph">' + logo(24) + '<b>' + (diag ? 'Diagnóstico' : 'Gestión de cierres') + ' <small class="ver" title="Versión instalada">v' + esc(VERSION) + '</small></b>' + (e && e.admin && !diag && !eligiendo ? '<button type="button" data-a="rem-abrir" aria-label="Remitentes" title="Remitentes que traen solicitudes">' + ic('engranaje', 18) + '</button>' : '') + '<button type="button" data-a="cerrar" aria-label="Cerrar">' + ic('x', 16) + '</button></div>' +
             (diag || eligiendo || rem ? '' : pestanasHTML(e)) + cimaHTML(e, p) + '<div class="pb">' + cuerpoHTML() + '</div><div class="fijo">' + fijoHTML(e, p) + '</div>' + (diag ? '<div class="pf dos">' + bt('dg-salir', 'Volver al panel', 'sm') + bt('dg-bajar', ic('bajar') + ' Descargar registro', 'p sm') + '</div>'
-                : rem ? pieRem(e) : eligiendo ? pieElegir() : '<div class="pf dos">' + (soyAdmin() ? bt('dg-entrar', ic('lupa', 13) + ' Diagnóstico' + (porRevisar(leerDiag()) ? ' <span class="cuenta">' + porRevisar(leerDiag()) + '</span>' : ''), 'sm') : '') + botonQuitados(e) + bt('conf', ic('web') + ' Abrir en la web', 'sm') + '</div>');
+                : rem ? pieRem(e) : eligiendo ? pieElegir() : '<div class="pf dos">' + (soyAdmin() ? bt('dg-entrar', ic('lupa', 13) + ' Diagnóstico' + (porRevisar(leerDiag()) ? ' <span class="cuenta">' + porRevisar(leerDiag()) + '</span>' : ''), 'sm') : '') + botonQuitados(e) + botonWeb(e) + '</div>');
         const l2 = panel.querySelector('.lista'); if (l2 && arriba[0]) l2.scrollTop = arriba[0];
         if (arriba[1]) panel.querySelector('.pb').scrollTop = arriba[1];
         sombra.getElementById('tst').innerHTML = toast ? '<div class="tst">' + esc(toast) + '</div>' : '';
@@ -2455,6 +2465,7 @@ button.chip.mano { border-style: dashed; border-color: #c2185b; }
         if (a.indexOf('rv-') === 0) { if (rv) { if (!/^rv-(ver|hoja|carpeta|mas|menos|ajustar)$/.test(a)) evento('boton', { boton: a }); alPulsarRevision(a, t.dataset.k); } return; }
         if (a !== 'cerrar' && a !== 'pestana') evento('boton', { boton: a, id: t.dataset.id });
         if (a === 'cerrar') { abierto = false; pintar(); }
+        else if (a === 'gestionar') { GM_openInTab((origen || 'https://cierres-waze.vercel.app') + '/#/gc-llegadas', { active: true, insert: true }); }
         else if (a === 'conf') { GM_openInTab((origen || 'https://cierres-waze.vercel.app') + '/#/gc-extension', { active: true, insert: true }); }
         else if (a === 'llegadas') empezar({ tipo: 'llegadas', modo: 'cola', origen, fase: 'buscar' });
         else if (a === 'traer') traerExpediente(origen);
